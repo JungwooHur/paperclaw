@@ -41,6 +41,9 @@ import reference_section  # noqa: E402
 _UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36"
 _FIG = re.compile(r'<figure[^>]*\bid="([^"]+)"[^>]*>(.*?)</figure>', re.DOTALL | re.I)
 _IMG = re.compile(r'<img[^>]+\bsrc="([^"]+)"', re.I)
+# One graphic of a figure: an image, or a drawing LaTeXML embeds as an svg object.
+_GRAPHIC = re.compile(r'<img[^>]+\bsrc="|<object[^>]+\btype="image/svg\+xml"', re.I)
+_SVG_TAG = re.compile(r"<svg\b[^>]*>|</svg\s*>", re.I)
 _CAP = re.compile(r'<figcaption[^>]*>(.*?)</figcaption>', re.DOTALL | re.I)
 _TAG = re.compile(r'<[^>]+>')
 _FNUM = re.compile(r'F(\d+)')
@@ -90,6 +93,9 @@ def fetch_html(arxiv_id: str):
     return None, None
 
 
+# `inject_figures`'s `error` when no HTML render of the paper has a figure.
+NO_HTML = "no HTML source with figures"
+
 _CAP_OWN = re.compile(r"^\s*(?:fig\.?|figure|그림)\s*[0-9A-Z]", re.I)
 
 
@@ -102,57 +108,137 @@ def _figure_caption(body: str) -> str:
     with a panel label, and since the number lives in that caption, the figure lost
     its number: on one page three figures appeared with no "Fig. N" at all, and one
     of them was additionally mislabelled from its id because the caption fallback
-    had nothing to read. Prefer the caption that opens with a figure label; fall
-    back to the first, which is right for a simple figure.
+    had nothing to read. Prefer the caption whose LaTeXML tag names a figure
+    (`_float_tag`), then one that opens with a figure label, then the first.
     """
-    caps = [_clean(c) for c in _CAP.findall(body)]
+    caps = _CAP.findall(body)
+    for c in caps:
+        named = _float_tag(c)
+        if named and named.group(1):
+            return _clean(c)
+    caps = [_clean(c) for c in caps]
     for c in caps:
         if _CAP_OWN.match(c):
             return c
     return caps[0] if caps else ""
 
 
+# A caption tag naming its float with a label: "Figure 2:", "Figure S1", "TABLE II:";
+# group 1 is set for a figure.
+_FLOAT_TAG = re.compile(r"(?:(figure|fig\.?|그림)|table|tab\.?|표)\s*"
+                        r"(?:[A-Z]{0,2}\.?\d+(?:\.\d+)*|[IVXL]+)\s*(?:[:.]|$)", re.I)
+_TAG_OPEN = re.compile(r'\s*<span class="ltx_tag\b[^>]*>', re.I)
+_SPAN_TAG = re.compile(r"<span\b[^>]*>|</span\s*>", re.I)
+
+
+def _float_tag(caption: str):
+    """The `_FLOAT_TAG` match of a `<figcaption>`'s LaTeXML tag (its leading
+    `<span class="ltx_tag ...">`); None for a caption with no tag or a tag that
+    names no float ("(a)")."""
+    m = _TAG_OPEN.match(caption)
+    if not m:
+        return None
+    depth = 1
+    for s in _SPAN_TAG.finditer(caption, m.end()):
+        depth += -1 if s.group().startswith("</") else 1
+        if not depth:
+            return _FLOAT_TAG.match(_clean(caption[m.end():s.start()]).strip())
+    raise ValueError("a caption's ltx_tag <span> is never closed")
+
+
+def _names_float(body: str) -> bool:
+    """True if the float whose body this is has a caption of its own, outside the
+    floats nested in it, whose tag names a figure or table (`_float_tag`)."""
+    for _, inner in _iter_figures(body):
+        body = body.replace(inner, "")
+    return any(_float_tag(c) for c in _CAP.findall(body))
+
+
+def _own(body: str) -> tuple:
+    """(own body, caption) of a float: `body` without the floats nested in it that
+    `_names_float`, and the own body's `_figure_caption`, or the whole body's when
+    the own body has no caption (a container of a captioned float)."""
+    own = body
+    for _, inner in _iter_figures(body):
+        if _names_float(inner):
+            own = own.replace(inner, "")
+    return own, _figure_caption(own) or _figure_caption(body)
+
+
+def _graphics(own: str) -> int:
+    """How many graphics a float's own body (`_own`) holds outside its captions:
+    each outermost inline `<svg>` as max(1, the `_GRAPHIC`s inside it), a
+    self-closing one as 1, and each `_GRAPHIC` outside those."""
+    html = _CAP.sub("", own)
+    kept, start, depth, count = [], 0, 0, 0
+    for m in _SVG_TAG.finditer(html):
+        if not depth:
+            begin = m.start()
+        tag = m.group()
+        depth += -1 if tag.startswith("</") else 0 if tag.endswith("/>") else 1
+        if depth < 0:
+            break
+        if not depth:
+            kept.append(html[start:begin])
+            count += max(1, len(_GRAPHIC.findall(html, begin, m.end())))
+            start = m.end()
+    if depth:
+        raise ValueError("unbalanced inline <svg> tags in a figure")
+    return count + len(_GRAPHIC.findall("".join(kept) + html[start:]))
+
+
 def parse_figures(html_text: str, source_url: str) -> list:
-    """Ordered list of {id, num, img_url, caption[, section]}, one per figure
-    image, deduped by image URL (composite figures expose one img per
-    subfigure); `section` as `enclosing_section` gives it."""
+    """Ordered list of {id, num, img_url, caption[, section]}, one per float
+    with an `<img>`, deduped by image URL, except a composite figure; `section`
+    as `enclosing_section` gives it.
+
+    A float's image and caption come from its `_own` body. A figure is a float
+    with a `figure_label` and no `.T` (table) id; it is composite when its own
+    body holds several `_graphics`. Sets `parse_figures.composite` to the
+    composite figures and `parse_figures.no_image` to the figures with no
+    `<img>` whose label no listed float carries, each as {id, num, caption[,
+    section]}, in document order.
+    """
     # Resolve relative img srcs against the page's <base href> if present. Some
     # arxiv HTML pages set `<base href="/html/<id>vN/">` and give srcs relative to
     # it (`images/x.jpg`); urljoin against the page URL alone would drop the version
     # dir and 404. Others have no <base> and srcs already include the version dir.
     bm = re.search(r'<base[^>]+href=["\']?([^"\'>\s]+)', html_text, re.I)
     base = urljoin(source_url, _html.unescape(bm.group(1))) if bm else source_url
-    out, seen, no_image = [], set(), []
+    out, seen, no_image, composite = [], set(), [], []
     sections = source_sections(html_text)
     for fid, body in _iter_figures(html_text):
-        imgs = _IMG.findall(body)
-        img = _IMG.search(body)
+        own, caption = _own(body)
+        label = figure_label(fid, caption)
+        is_figure = label is not None and ".T" not in fid
+        fig = {"id": fid, "num": label, "caption": caption[:1900]}
+        section = enclosing_section(sections, html_text.find(f'id="{fid}"'))
+        if section:
+            fig["section"] = section
+        if is_figure and _graphics(own) > 1:
+            composite.append(fig)
+            continue
+        img = _IMG.search(own)
         if not img:
             # A <figure> with a caption but no <img>: the converter rendered it as
             # markup rather than an image (common on ar5iv when arxiv-native 404s).
             # Recording it matters — this is how a page silently lost its Figure 1
             # while an appendix figure sat in that slot, and nothing reported it.
-            if ".T" in fid:
-                continue        # a <figure class="ltx_table"> — extract_paper_tables owns it
-            no_image.append(figure_label(fid, _figure_caption(body)) or fid)
+            if is_figure:
+                no_image.append(fig)
             continue
         url = urljoin(base, _html.unescape(img.group(1)))
         if url in seen:
             continue
         seen.add(url)
-        caption = _figure_caption(body)[:1900]
-        fig = {"id": fid, "num": figure_label(fid, caption), "img_url": url,
-               "caption": caption}
-        section = enclosing_section(sections, html_text.find(f'id="{fid}"'))
-        if section:
-            fig["section"] = section
-        out.append(fig)
-    parse_figures.no_image = no_image     # read by inject_figures for its report
+        out.append(dict(fig, img_url=url))
+    parse_figures.no_image = [f for f in no_image
+                              if f["num"] not in {g["num"] for g in out}]
+    parse_figures.composite = composite
     return out
 
 
 _FIG_OPEN = re.compile(r'<figure[^>]*\bid="([^"]+)"[^>]*>', re.I)
-_SUBFIG = re.compile(r"\.sf\d+$", re.I)
 
 
 def _iter_figures(html_text: str):
@@ -166,27 +252,30 @@ def _iter_figures(html_text: str):
     of the page. extract_paper_tables already had to stop using this pattern for
     exactly the same reason.
 
-    Sub-figures are skipped: a panel is part of its parent, never a figure of its own.
+    A float nested in another that does not `_names_float` is a panel of it (a
+    sub-figure captioned "(a) ...", an uncaptioned `S1.F1.2` or `S1.F1.fig1`),
+    never yielded.
     """
+    outer_end = 0
     for m in _FIG_OPEN.finditer(html_text):
         fid = m.group(1)
-        if _SUBFIG.search(fid):
-            continue
         # walk forward keeping the figure nesting depth, so the body ends at the
         # </figure> that closes THIS element
         depth, i = 1, m.end()
-        while depth and i < len(html_text):
+        while depth:
+            close = html_text.find("</figure", i)
+            if close == -1:
+                raise ValueError(f"figure {fid} is never closed")
             nxt_open = html_text.find("<figure", i)
-            nxt_close = html_text.find("</figure", i)
-            if nxt_close == -1:
-                break
-            if nxt_open != -1 and nxt_open < nxt_close:
-                depth += 1
-                i = nxt_open + 7
+            if nxt_open != -1 and nxt_open < close:
+                depth, i = depth + 1, nxt_open + 7
             else:
-                depth -= 1
-                i = nxt_close + 8
-        yield fid, html_text[m.end():max(m.end(), i - 9)]
+                depth, i = depth - 1, close + 8
+        body = html_text[m.end():close]
+        if m.start() < outer_end and not _names_float(body):
+            continue
+        outer_end = max(outer_end, close)
+        yield fid, body
 
 
 def _has_our_caption(block: dict) -> bool:
@@ -987,105 +1076,136 @@ def inject_figures(page_id: str, arxiv_id: str, apply: bool = False,
 
     html_text, src = fetch_html(arxiv_id)
     if not html_text:
-        rep["error"] = "no HTML source with figures"
+        rep["error"] = NO_HTML
         return rep
     figs = parse_figures(html_text, src)
     rep["found"] = len(figs)
     rep["source"] = src
-    missing = getattr(parse_figures, "no_image", [])
+    missing, composite = parse_figures.no_image, parse_figures.composite
     if missing:
         # Loud, because the page will look complete: it still gets every other
         # figure, and FIGURES_MISSING only fires when a page has NO images at all.
-        rep["no_image"] = missing
+        rep["no_image"] = [f["num"] for f in missing]
+    if composite:
+        rep["composite"] = [f["num"] for f in composite]
+    planned = {f["num"] for f in figs}
+    # {label: why} for each composite or no-image figure placed nowhere.
+    unplaced = {f["num"]: "label planned from HTML" for f in composite
+                if f["num"] in planned}
+    # {`_label_key`: the first figure in document order with that label} for
+    # each label whose image comes from the PDF.
+    to_pdf = {}
+    for f in sorted(missing + composite,
+                    key=lambda f: html_text.find(f'id="{f["id"]}"')):
+        if f["num"] not in planned:
+            to_pdf.setdefault(_label_key(f["num"]), f)
 
-    # --force means REPLACE, not "add a second set". Without this it only bypassed
-    # the skip, so forcing a page that already had figures left it with BOTH copies
-    # — the doubling bug extract_pdf_media already fixed. Old images go only after
-    # the source parsed successfully, so a failed fetch can't strip a good page.
-    if force and page_imgs and figs:
-        # Replace only images this pipeline is responsible for. Ours always carry a
-        # "Figure N" caption; an agent-injected one carries none but sits NESTED
-        # under its caption paragraph. A TOP-LEVEL image with no caption is neither
-        # — it is one a human placed by hand (e.g. supplying a figure the source
-        # renders as markup and we cannot extract), and re-healing must not delete
-        # someone's manual repair.
-        top_ids = {b["id"] for b in blocks if b["type"] == "image"}
-        replaceable = [b for b in page_imgs
-                       if _has_our_caption(b) or b["id"] not in top_ids]
-        rep["replaced"] = len(replaceable)
-        rep["kept_manual"] = len(page_imgs) - len(replaceable)
-        if apply:
-            for b in replaceable:
-                notion("PATCH", f"/blocks/{b['id']}", {"archived": True})
-                time.sleep(0.2)
-            blocks = vs.fetch_blocks(page_id)
+    # Each `to_pdf` figure the PDF has a crop of joins `figs`, its image the
+    # crop's local `path` in place of an `img_url`.
+    import shutil
+    import tempfile
+    import extract_pdf_media as pm
+    crop_dir, pdf = tempfile.mkdtemp(prefix="pdfmedia_"), None
+    try:
+        if to_pdf:
+            refused = []
+            try:
+                pdf = pm.fetch_pdf(arxiv_id)
+                media = pm.render_media(pdf, crop_dir, kinds=("figure",),
+                                        only=set(to_pdf), unrendered=refused)
+            except Exception as e:
+                rep["error"] = ("PDF fetch or render failed: "
+                                + f"{type(e).__name__}: {e}"[:160])
+                return rep
+            crops = {_label_key(num): item["path"] for (_, num), item in media.items()}
+            problems = {_label_key(u["label"]): u["problem"] for u in refused}
+            for key, f in to_pdf.items():
+                if key in crops:
+                    figs.append(dict(f, path=crops[key]))
+                elif key in problems:
+                    unplaced[f["num"]] = f"crop refused: {problems[key]}"
+                else:
+                    unplaced[f["num"]] = "not found in the PDF"
 
-    # Resolve anchors first, then fill the gaps IN NUMERIC ORDER. A figure the body
-    # never cites (or whose citation the translation dropped) used to fall straight
-    # to "__end__" — which is the last section, so it surfaced in the appendix while
-    # the figures around it sat chapters earlier. It now goes to its own section,
-    # after the figures that section cites before it, else beside the nearest
-    # placed neighbour (`figure_anchors`); the page end remains the last resort.
-    _sort_key = lambda f: _series_key(f["num"])
-    by_num = figure_anchors(figs, blocks, source_sections(html_text))
-    resolved = {id(f): by_num.get(f["num"]) for f in figs}
-    ordered_figs = sorted(figs, key=_sort_key)
-
-    groups, order = {}, []
-    for f in ordered_figs:
-        anchor = resolved[id(f)]
-        key = anchor or "__end__"
-        if key not in groups:
-            groups[key] = []
-            order.append(key)
-        groups[key].append(f)
-
-    for key in order:
-        children = []
-        for f in groups[key]:
+        # --force means REPLACE, not "add a second set". Without this it only bypassed
+        # the skip, so forcing a page that already had figures left it with BOTH copies
+        # — the doubling bug extract_pdf_media already fixed. Old images go only after
+        # the source parsed successfully, so a failed fetch can't strip a good page.
+        if force and page_imgs and figs:
+            # Replace only images this pipeline is responsible for. Ours always carry a
+            # "Figure N" caption; an agent-injected one carries none but sits NESTED
+            # under its caption paragraph. A TOP-LEVEL image with no caption is neither
+            # — it is one a human placed by hand (e.g. supplying a figure the source
+            # renders as markup and we cannot extract), and re-healing keeps it.
+            top_ids = {b["id"] for b in blocks if b["type"] == "image"}
+            replaceable = [b for b in page_imgs
+                           if _has_our_caption(b) or b["id"] not in top_ids]
+            rep["replaced"] = len(replaceable)
+            rep["kept_manual"] = len(page_imgs) - len(replaceable)
             if apply:
-                fid = upload_image_from_url(f["img_url"])
-                if not fid:
-                    continue
-                children.append(_image_block(fid, f["caption"]))
-                time.sleep(0.2)
-            else:
-                children.append({"_fig": f["num"], "_after": key})
-        if not children:
-            continue
-        rep["placed"] += len(children)
-        if apply:
-            body = {"children": children}
-            end_of_body = reference_section.body_end_anchor(blocks)
-            if key != "__end__":
-                body["after"] = key
-            elif end_of_body:
-                body["after"] = end_of_body
-            notion("PATCH", f"/blocks/{page_id}/children", body)
-            time.sleep(0.34)
+                for b in replaceable:
+                    notion("PATCH", f"/blocks/{b['id']}", {"archived": True})
+                    time.sleep(0.2)
+                blocks = vs.fetch_blocks(page_id)
 
-    # AFTER the HTML pass and after --force has archived the old images: running it
-    # earlier meant the "is this number already present?" check saw images that
-    # were about to be deleted, so the fallback skipped every one of them.
-    rep["pdf_fallback"] = 0
-    numeric_missing = {int(x) for x in missing if str(x).isdigit()}
-    if numeric_missing and apply:
-        # The HTML has these figures but not as images — LaTeXML rendered them as
-        # vector markup, so there is no <img> to upload and the page silently ends
-        # up short. Nothing covered this: heal_pdf_media deliberately stands down
-        # whenever HTML exists, so "HTML present but this figure missing" belonged
-        # to no one. The PDF always has every figure; render just the missing
-        # numbers so the ones HTML did supply are not re-done.
-        try:
-            import extract_pdf_media as pm
-            sub = pm.inject(page_id, arxiv_id, apply=True, force=False,
-                            kinds=("figure",), keep_text=True,
-                            only=numeric_missing)
-            rep["pdf_fallback"] = sub.get("placed") or 0
-        except Exception as e:
-            rep["pdf_fallback_error"] = f"{type(e).__name__}: {e}"[:160]
+        # Resolve anchors first, then fill the gaps IN NUMERIC ORDER. A figure the body
+        # never cites (or whose citation the translation dropped) used to fall straight
+        # to "__end__" — which is the last section, so it surfaced in the appendix while
+        # the figures around it sat chapters earlier. It now goes to its own section,
+        # after the figures that section cites before it, else beside the nearest
+        # placed neighbour (`figure_anchors`); the page end remains the last resort.
+        _sort_key = lambda f: _series_key(f["num"])
+        by_num = figure_anchors(figs, blocks, source_sections(html_text))
+        resolved = {id(f): by_num.get(f["num"]) for f in figs}
+        ordered_figs = sorted(figs, key=_sort_key)
 
-    return rep
+        groups, order = {}, []
+        for f in ordered_figs:
+            anchor = resolved[id(f)]
+            key = anchor or "__end__"
+            if key not in groups:
+                groups[key] = []
+                order.append(key)
+            groups[key].append(f)
+
+        rep["pdf_fallback"] = 0
+        if not apply:
+            rep["pdf_plan"] = [f["num"] for key in order for f in groups[key]
+                               if "path" in f]
+        for key in order:
+            children, sent = [], []
+            for f in groups[key]:
+                if apply:
+                    fid = (upload_image(f["path"]) if "path" in f
+                           else upload_image_from_url(f["img_url"]))
+                    if not fid:
+                        if "path" in f:
+                            unplaced[f["num"]] = "upload failed"
+                        continue
+                    children.append(_image_block(fid, f["caption"]))
+                    time.sleep(0.2)
+                sent.append(f)
+            if apply and children:
+                body = {"children": children}
+                end_of_body = reference_section.body_end_anchor(blocks)
+                if key != "__end__":
+                    body["after"] = key
+                elif end_of_body:
+                    body["after"] = end_of_body
+                notion("PATCH", f"/blocks/{page_id}/children", body)
+                time.sleep(0.34)
+            from_pdf = sum("path" in f for f in sent)
+            rep["placed"] += len(sent) - from_pdf
+            rep["pdf_fallback"] += from_pdf
+        if unplaced:
+            rep["unplaced"] = [{"label": label, "reason": unplaced[label]}
+                               for label in sorted(unplaced, key=_series_key)]
+
+        return rep
+    finally:
+        shutil.rmtree(crop_dir)
+        if pdf not in (None, arxiv_id):
+            os.remove(pdf)
 
 
 _ARXIV_RE = re.compile(r"arxiv\.org/(?:abs|html|pdf)/(\d{4}\.\d{4,5})", re.I)
@@ -1186,12 +1306,13 @@ def recaption_page(page_id: str, arxiv_id: str = None, apply: bool = False) -> d
     if not arxiv_id:
         rep["error"] = "no arxiv id"
         return rep
-    html_text, src = fetch_html(arxiv_id)
+    html_text, _ = fetch_html(arxiv_id)
     if not html_text:
         rep["error"] = "no HTML source"
         return rep
-    bodies = {fid: body for fid, body in _iter_figures(html_text)}
-    good = {f["id"]: f["caption"] for f in parse_figures(html_text, src)}
+    owns = {fid: _own(body) for fid, body in _iter_figures(html_text)}
+    bodies = {fid: own for fid, (own, _) in owns.items()}
+    good = {fid: caption[:1900] for fid, (_, caption) in owns.items()}
     for b in vs.fetch_blocks(page_id):
         if b["type"] != "image":
             continue

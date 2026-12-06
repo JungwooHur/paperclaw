@@ -301,6 +301,44 @@ nothing reads the budget.
   a part that ends its page's text, one whose first print is ruled rows with the
   part's rule extent and columns that no caption of that page claims; a later crop
   that meets another float of its page (`MEETS_FLOAT`) is reported, not placed.
+- **A figure whose panels are separate graphics is placed whole from the PDF, or
+  not at all.** `extract_paper_figures.parse_figures` reads a float's image,
+  caption and graphics from its own body: the float without the floats nested in
+  it that name themselves, i.e. whose own caption carries a LaTeXML tag naming a
+  figure or table with a label (`Figure 2`, `Figure S1`, `TABLE II`). A float
+  with no caption of its own there (a container of a captioned float) takes the
+  caption of its whole body. A figure (a float with a figure label and no table
+  id) is composite when more than one graphic sits in its own body outside its
+  captions: an `<img>`, an svg `<object>`, or an outermost inline `<svg>`, which
+  counts as the `<img>`s and svg objects it holds, at least one (a self-closing
+  one is one). Its HTML holds no image of the whole figure, and its first `<img>`
+  is one panel. Any other nested float is a panel (an untagged caption, a `(a)`
+  tag, none at all as in `S1.F1.2` or `S1.F1.fig1`): its graphics count for its
+  figure, and it never plans an image of its own. A composite goes to the PDF
+  path with the figures that have no `<img>`, each unless another float plans
+  its label from the HTML: `extract_pdf_media.render_media(only=...)` (lettered
+  labels included) crops the whole figure, one crop per label, and the crop
+  joins the HTML figures as the first float in document order with that label
+  (id, label, own caption, source section), placed in the same pass, so
+  `figure_anchors` and the numeric order within an anchor treat it as any other
+  figure; `--force` archives the page's old images first, unless nothing would
+  replace them. A composite whose label another float plans, and one the PDF
+  path does not place (crop refused, label not found in the PDF, upload failed),
+  is listed in the injector's `unplaced` and the healer's `FIGURES not placed:`
+  line, and no image of it goes up. A PDF fetch or render that raises ends the
+  run before anything is archived or placed, HTML figures included: the report's
+  `error` names it and the healer prints `FIGURES error`. The healer never
+  retries a page that holds its captioned figures, so a page given only its HTML
+  figures would keep the gaps of one transient failure, and a forced run would
+  have archived good images for nothing; with nothing placed, the next cycle runs
+  it as a clean page. The injector removes the PDF it fetched and its crops once
+  placement ends, dry run or applied. A table, or a float with no figure label
+  (an algorithm, a listing), is never composite and never reported. A dry run
+  lists `composite` and the labels placed from the PDF (`pdf_plan`);
+  `pdf_fallback` counts them.
+  A page placed before this keeps its first-panel images: the healer leaves a
+  page with captioned figures alone, and `--force` also drops images placed by
+  hand.
 - **A script that opens a PDF sends MuPDF's messages to stderr**
   (`fitz.set_messages(fd=2)` before `fitz.open`). PyMuPDF prints them on stdout by
   default (`MuPDF error: ...`), into any JSON the script prints there;
