@@ -205,27 +205,6 @@ class TestPlacement:
         assert placed[("figure", 9)] == "i2"
 
 
-class TestFillingOnlyWhatIsMissing:
-
-    def test_a_lettered_figure_already_on_the_page_is_not_added_again(self, monkeypatch):
-        blocks = [para("p", "본문 " * 600), image("s2", "Figure S2: supplementary")]
-        monkeypatch.setattr(vs, "fetch_blocks", lambda _: blocks)
-
-        def no_pdf(*_):
-            raise AssertionError("fetched the PDF for a figure already placed")
-        monkeypatch.setattr(pm, "fetch_pdf", no_pdf)
-        rep = pm.inject("p", "paper.pdf", apply=False, kinds=("figure",), only={"S2"})
-        assert rep.get("skipped_existing")
-
-    def test_the_numbered_check_is_unchanged(self, monkeypatch):
-        blocks = [para("p", "본문 " * 600), image("f2", "Figure 2 Results")]
-        monkeypatch.setattr(vs, "fetch_blocks", lambda _: blocks)
-        monkeypatch.setattr(pm, "fetch_pdf", lambda *_: (_ for _ in ()).throw(
-            AssertionError("fetched the PDF for a figure already placed")))
-        rep = pm.inject("p", "paper.pdf", apply=False, kinds=("figure",), only={2})
-        assert rep.get("skipped_existing")
-
-
 class TestOrderingMixedLabels:
 
     def test_numbered_floats_come_before_each_lettered_series(self):

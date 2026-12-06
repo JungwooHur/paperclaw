@@ -73,7 +73,7 @@ from heal_equations import heal_equations
 from heal_mangled_math import heal_page as heal_mangled
 from heal_math_fences import heal_page as heal_fences
 from strip_furniture import strip_furniture
-from extract_paper_figures import heal_figures
+from extract_paper_figures import NO_HTML, heal_figures
 from extract_paper_tables import heal_tables
 from extract_pdf_media import heal_pdf_media
 import page_kind
@@ -250,11 +250,17 @@ def heal(pages, apply):
         n_fig = n_tbl = 0
         try:
             _fig = heal_figures(pid, apply=apply)
-            n_fig = _fig.get("placed") or 0
+            n_fig = (_fig.get("placed") or 0) + (_fig.get("pdf_fallback") or 0)
             if _fig.get("no_image"):
                 # The page keeps every other figure, so it looks complete; say so.
                 print(f"  {pid}: FIGURES no image in source for "
                       f"{','.join(map(str, _fig['no_image']))}", file=sys.stderr)
+            if _fig.get("unplaced"):
+                print(f"  {pid}: FIGURES not placed: " + "; ".join(
+                    f"{u['label']} ({u['reason']})" for u in _fig["unplaced"]),
+                    file=sys.stderr)
+            if _fig.get("error") not in (None, NO_HTML):
+                print(f"  {pid}: FIGURES error {_fig['error']}", file=sys.stderr)
         except Exception as e:
             print(f"  {pid}: figure-heal error {type(e).__name__}: {e}", file=sys.stderr)
         try:

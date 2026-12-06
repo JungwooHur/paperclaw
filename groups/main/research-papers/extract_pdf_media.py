@@ -2645,8 +2645,7 @@ def fetch_pdf(source: str) -> str:
 
 
 def inject(page_id: str, source: str, apply: bool = False, force: bool = False,
-           kinds=("figure", "table"), keep_text: bool = False,
-           only: set = None) -> dict:
+           kinds=("figure", "table"), keep_text: bool = False) -> dict:
     """Render from the PDF and insert each image after its first mention."""
     import time
 
@@ -2672,26 +2671,7 @@ def inject(page_id: str, source: str, apply: bool = False, force: bool = False,
     have = {k: 0 for k in full_kinds}
     for b in page_images:
         have[_img_kind(b)] = have.get(_img_kind(b), 0) + 1
-    # `only` means "fill these specific numbers". Whether the page has OTHER
-    # figures says nothing about whether figure 4 is present, so the blanket
-    # "already has figures, skip" guard must not apply — it made the HTML-gap
-    # fallback a no-op on exactly the pages that needed it. Drop numbers that are
-    # already there instead.
-    if only is not None:
-        present = set()
-        for b in page_images:
-            label = _image_figure_label(_image_caption(b))
-            if label is not None:
-                present.add(ef._label_key(label))
-        only = {n for n in only if ef._label_key(n) not in present}
-        if not only:
-            rep = {"page": page_id, "existing": have, "kinds": [], "found": 0,
-                   "placed": 0, "replaced": 0, "text_archived": 0,
-                   "skipped_existing": True}
-            return rep
-        todo = tuple(k for k in kinds if k == "figure")
-    else:
-        todo = tuple(k for k in full_kinds if force or not have[k])
+    todo = tuple(k for k in full_kinds if force or not have[k])
     rep = {"page": page_id, "existing": have, "kinds": list(todo),
            "found": 0, "placed": 0, "replaced": 0, "text_archived": 0}
     # On a page with no text yet every image anchors nowhere and lands at the top,
@@ -2709,7 +2689,7 @@ def inject(page_id: str, source: str, apply: bool = False, force: bool = False,
     out_dir = tempfile.mkdtemp(prefix="pdfmedia_")
     unrendered = []
     media = render_media(pdf, out_dir,
-                         kinds=tuple({base_kind(k) for k in todo}), only=only,
+                         kinds=tuple({base_kind(k) for k in todo}),
                          unrendered=unrendered)
     media = {key: item for key, item in media.items() if key[0] in todo}
     rep["found"] = len(media)
