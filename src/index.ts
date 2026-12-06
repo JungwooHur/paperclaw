@@ -429,6 +429,15 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
   // either way. (Cast, or the checks after the run would read it as never
   // reassigned.)
   let attribution = 'unknown' as 'unknown' | 'on' | 'off';
+  // The prompts error results took since this container's last answer to an
+  // input: open, so its exit puts them back.
+  const failedPrompts: OpenPrompt[] = [];
+  /** Settles failedPrompts: given up, never put back. */
+  const giveUpFailed = (): void => {
+    for (const prompt of failedPrompts.splice(0)) prompt.answered = true;
+    const settled = shiftAnswered(prompts);
+    if (settled !== undefined) answeredCursor = settled;
+  };
 
   const onOutput = async (result: ContainerOutput): Promise<void> => {
     // Streaming output callback — called for each agent result
@@ -443,6 +452,7 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
       else if (result.turn) attribution = 'on';
       else if (raw !== null) attribution = 'off';
       if (attribution === 'off') {
+        giveUpFailed();
         // As before attribution, a restart puts nothing back.
         attributionOff.add(chatJid);
         trackOpenPrompts(chatJid, prompts);
@@ -457,7 +467,7 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
           'Agent output after its run ended, delivered without state changes',
         );
       }
-      const limit = recordUsageLimit(raw);
+      const limit = result.isError ? recordUsageLimit(raw) : null;
       if (limit) {
         // The CLI's refusal, not an answer: hold the request for the reset.
         // The refused turn's inputs stay unanswered.
@@ -487,15 +497,22 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
       }
       // A request got through: an open window is over. The held messages it
       // releases run at the end, below.
-      closed = closeUsageLimitOnAnswer(raw);
+      closed = closeUsageLimitOnAnswer(raw, result.isError === true);
     }
     if (!runEnded && (turn || raw !== null)) {
-      if (turn) {
+      if (turn && result.isError) {
+        // An error result answers none of the prompts its turn took
+        // (docs/SPEC.md "Usage Limits").
+        failedPrompts.push(
+          ...prompts.filter((p) => turn.inputs.some((id) => id === p.ref)),
+        );
+      } else if (turn) {
         // Exactly the prompts its turn took, textless or not. A turn only
         // the runner or the CLI started (`internal`, no inputs) settles none.
         const unknown = markAnswered(prompts, turn.inputs);
         if (unknown.length > 0)
           logUnknownInputs(group, previousCursor, unknown);
+        if (turn.inputs.length > 0) giveUpFailed();
       } else if (prompts.length > 0) {
         // No `turn`: a result ends a turn, and turns take prompts in the
         // order they were given, so it settles the oldest open prompt. A
@@ -513,7 +530,7 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
       if (settled !== undefined) answeredCursor = settled;
       trackOpenPrompts(chatJid, prompts);
       if (usageLimited) {
-        // A turn after a refusal (extra usage, say): save what the exit
+        // A turn after a refusal (usage credits, say): save what the exit
         // will, so a restart before it leaves the same messages pending.
         // Without `turn` not an exact cursor: the turn settles the oldest
         // open prompt, which is the refused one, whichever it answered.
@@ -530,7 +547,7 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
       if (text) {
         await channel.sendMessage(chatJid, text);
         outputSentToUser = true;
-        fileAnsweredQa(chatJid, text);
+        if (!result.isError) fileAnsweredQa(chatJid, text);
       }
     }
     // A turn ended: the container is idle until its next input. Not on the
@@ -600,6 +617,9 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
     return true;
   }
 
+  // Whether the exit puts back, giving nothing up, an input an error result's
+  // turn took.
+  let errorRetried = false;
   // Where the exit leaves the cursor, and whether the queue retries.
   const settleExit = (): boolean => {
     if (attribution === 'on' && outputsLate) {
@@ -637,6 +657,8 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
         const joined = to !== undefined && to < promptEnd(prompts, starts[0]);
         if (joined) starts[0] = to;
         else starts.shift();
+      } else {
+        errorRetried = failedPrompts.length > 0;
       }
       const from = starts[0];
       if (from !== undefined) {
@@ -644,14 +666,14 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
         rememberPutBack(chatJid, [from, end]);
         discardRefusedInput(chatJid, prompts);
         logger.warn(
-          { group: group.name, error: output === 'error' || hadError },
+          { group: group.name, error: output !== 'success' || hadError },
           'Container exited with input no result answered, putting it back for retry',
         );
         return false;
       }
     }
 
-    if (output === 'error' || hadError) {
+    if (output !== 'success' || hadError) {
       // If we already sent output to the user, don't roll back the cursor —
       // the user got their response and re-processing would send duplicates.
       if (outputSentToUser) {
@@ -679,6 +701,12 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
     return true;
   };
   const done = settleExit();
+  if (output === 'error' && !errorRetried) {
+    // The next message starts a new session (docs/SPEC.md, "How Sessions
+    // Work").
+    delete sessions[group.folder];
+    deleteSession(group.folder);
+  }
   // The exit settled the cursor itself: a restart now has nothing to redo.
   rememberOpenFrom(chatJid, undefined);
   // Behind the cursor wherever the exit left it, so no rollback reaches them.
@@ -752,13 +780,18 @@ function logUnknownInputs(
   }
 }
 
+/**
+ * Runs the group's message container. Returns 'error' when the container
+ * exited with an error, 'unstarted' when runContainerAgent threw before one
+ * ran.
+ */
 async function runAgent(
   group: RegisteredGroup,
   prompt: string,
   chatJid: string,
   promptRef: string,
-  onOutput?: (output: ContainerOutput) => Promise<void>,
-): Promise<'success' | 'error'> {
+  onOutput: (output: ContainerOutput) => Promise<void>,
+): Promise<'success' | 'error' | 'unstarted'> {
   const isMain = group.folder === MAIN_GROUP_FOLDER;
   const sessionId = sessions[group.folder];
 
@@ -797,23 +830,25 @@ async function runAgent(
   // overwrite the session a later run of the group has stored since.
   let usageLimited = false;
   let returned = false;
-  const wrappedOnOutput = onOutput
-    ? async (output: ContainerOutput) => {
-        if (typeof output.result === 'string' && isUsageLimit(output.result)) {
-          usageLimited = true;
-        }
-        if (
-          output.newSessionId &&
-          output.status !== 'error' &&
-          !usageLimited &&
-          !returned
-        ) {
-          sessions[group.folder] = output.newSessionId;
-          setSession(group.folder, output.newSessionId);
-        }
-        await onOutput(output);
-      }
-    : undefined;
+  const wrappedOnOutput = async (output: ContainerOutput) => {
+    if (
+      output.isError &&
+      typeof output.result === 'string' &&
+      isUsageLimit(output.result)
+    ) {
+      usageLimited = true;
+    }
+    if (
+      output.newSessionId &&
+      output.status !== 'error' &&
+      !usageLimited &&
+      !returned
+    ) {
+      sessions[group.folder] = output.newSessionId;
+      setSession(group.folder, output.newSessionId);
+    }
+    await onOutput(output);
+  };
 
   try {
     const output = await runContainerAgent(
@@ -837,15 +872,6 @@ async function runAgent(
     if (output.newSessionId && output.status !== 'error' && !usageLimited) {
       sessions[group.folder] = output.newSessionId;
       setSession(group.folder, output.newSessionId);
-    } else if (output.status === 'error' && !usageLimited) {
-      // Drop the stored session ID so the next message starts fresh.
-      // Without this, a single bad session (e.g. claude failed to resume
-      // because projects/<id>/ was removed) infinitely repeats: orchestrator
-      // resends old ID → claude crashes → agent echoes the same ID back.
-      // Not after a refusal: the CLI exits 1 after an error result once stdin
-      // closes, which is no sign of a bad session, and the group keeps its own.
-      delete sessions[group.folder];
-      deleteSession(group.folder);
     }
 
     if (output.status === 'error') {
@@ -858,8 +884,8 @@ async function runAgent(
 
     return 'success';
   } catch (err) {
-    logger.error({ group: group.name, err }, 'Agent error');
-    return 'error';
+    logger.error({ group: group.name, err }, 'Container agent did not start');
+    return 'unstarted';
   }
 }
 

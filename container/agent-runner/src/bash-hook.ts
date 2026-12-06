@@ -9,14 +9,8 @@ import type {
 /** Auth variables the SDK needs and the agent's commands must not read. */
 export const SECRET_ENV_VARS = ['ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN'];
 
-/**
- * Shell text put before every Bash command, ending in a newline: unsets
- * SECRET_ENV_VARS, sets the shell's stdin to /dev/null and runs `:` on a
- * single-quoted newline.
- */
-export const COMMAND_PREFIX =
-  `unset ${SECRET_ENV_VARS.join(' ')} 2>/dev/null; ` +
-  `exec </dev/null; : '\n'\n`;
+/** Shell text put before every Bash command: unsets SECRET_ENV_VARS. */
+export const COMMAND_PREFIX = `unset ${SECRET_ENV_VARS.join(' ')} 2>/dev/null; `;
 
 /** The PreToolUse hook: each Bash call with COMMAND_PREFIX before its command. */
 export const sanitizeBashHook: HookCallback = async (input) => {

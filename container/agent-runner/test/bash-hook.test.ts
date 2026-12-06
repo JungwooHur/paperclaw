@@ -6,22 +6,18 @@
 import { randomUUID } from 'crypto';
 import fs from 'fs';
 import http from 'http';
+import { createRequire } from 'module';
 import type { AddressInfo } from 'net';
 import os from 'os';
 import path from 'path';
-import { fileURLToPath } from 'url';
 
 import { query, type HookCallback } from '@anthropic-ai/claude-agent-sdk';
 import { beforeAll, describe, expect, it } from 'vitest';
 
 import { sanitizeBashHook } from '../src/bash-hook.js';
 
-const CLI = fileURLToPath(
-  new URL(
-    '../node_modules/@anthropic-ai/claude-agent-sdk/cli.js',
-    import.meta.url,
-  ),
-);
+/** The native CLI the SDK spawns, from its platform package. */
+const CLI_PACKAGE = `@anthropic-ai/claude-agent-sdk-${process.platform}-${process.arch}`;
 
 /** Value of PROBE_VAR in the CLI's environment. */
 const PROBE = 'probe-value';
@@ -59,6 +55,9 @@ const AS_WRITTEN: Record<string, string> = {
 
 /** Prints `out` and leaves exit status 3. */
 const EXIT_3 = 'echo out | cat; (exit 3)';
+
+/** What the CLI returns for a command that printed nothing. */
+const NO_OUTPUT = '(Bash completed with no output)';
 
 /** Commands whose last command exits 1, which the CLI reads as no error. */
 const NOT_ERRORS = [
@@ -251,15 +250,17 @@ let hooked: Map<string, ToolResult>;
 let raw: Map<string, ToolResult>;
 
 beforeAll(async () => {
-  if (!fs.existsSync(CLI)) {
-    throw new Error(`${CLI} missing: run npm ci in container/agent-runner`);
-  }
+  // Throws when npm ci in container/agent-runner left the CLI out.
+  createRequire(import.meta.url).resolve(`${CLI_PACKAGE}/claude`);
+  const commands = [
+    ...Object.keys(AS_WRITTEN),
+    AUTH_KEY,
+    EXIT_3,
+    ...NOT_ERRORS,
+  ];
   [hooked, raw] = await Promise.all([
-    runBash(
-      [...Object.keys(AS_WRITTEN), AUTH_KEY, EXIT_3, ...NOT_ERRORS],
-      [sanitizeBashHook],
-    ),
-    runBash([PIPED_VAR, PIPED_FOR, AUTH_KEY, ...NOT_ERRORS], []),
+    runBash(commands, [sanitizeBashHook]),
+    runBash(commands, []),
   ]);
 }, 90_000);
 
@@ -283,7 +284,7 @@ describe('a Bash call through the runner hook', () => {
 
   for (const command of NOT_ERRORS) {
     it(`reads exit 1 of ${JSON.stringify(command)} as no error`, () => {
-      expect(hooked.get(command)).toEqual({ text: '', isError: false });
+      expect(hooked.get(command)).toEqual({ text: NO_OUTPUT, isError: false });
       expect(hooked.get(command)).toEqual(raw.get(command));
     });
   }
@@ -294,11 +295,15 @@ describe('a Bash call without the hook, under the pinned CLI', () => {
     expect(raw.get(AUTH_KEY)).toEqual({ text: 'k=set', isError: false });
   });
 
-  it('erases a $VAR in a piped command', () => {
-    expect(raw.get(PIPED_VAR)).toEqual({ text: 'v=', isError: false });
-  });
+  // The hook only unsets: it relies on the CLI passing commands to bash as
+  // written, stdin /dev/null, exit status kept.
+  for (const [command, expected] of Object.entries(AS_WRITTEN)) {
+    it(`runs ${JSON.stringify(command)} as written`, () => {
+      expect(raw.get(command)).toEqual({ text: expected, isError: false });
+    });
+  }
 
-  it("feeds /dev/null to a pipe's last stage", () => {
-    expect(raw.get(PIPED_FOR)).toEqual({ text: '', isError: false });
+  it('keeps the exit status', () => {
+    expect(raw.get(EXIT_3)).toEqual(hooked.get(EXIT_3));
   });
 });

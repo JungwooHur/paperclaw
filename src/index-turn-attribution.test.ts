@@ -23,7 +23,7 @@ vi.mock('./container-runtime.js', () => ({
 }));
 vi.mock('./qa-followup.js', () => ({
   qaFollowupCommand: vi.fn(),
-  worthFilingCheck: () => false,
+  worthFilingCheck: vi.fn(() => false),
 }));
 
 import { ASSISTANT_NAME, IDLE_TIMEOUT } from './config.js';
@@ -52,6 +52,7 @@ import {
   _setChannels,
   _setRegisteredGroups,
 } from './index.js';
+import { worthFilingCheck } from './qa-followup.js';
 import { RESENT_PREFIX } from './router.js';
 import { Channel, NewMessage, RegisteredGroup } from './types.js';
 
@@ -136,6 +137,11 @@ interface FakeContainer {
    * given), or one whose guard switched attribution off ('off').
    */
   result(text: string | null, turn?: ContainerTurn | 'off'): Promise<void>;
+  /**
+   * A result the runner flags `isError`: an API error, or the CLI's
+   * usage-limit refusal, which the CLI always flags.
+   */
+  error(text: string, turn?: ContainerTurn | 'off'): Promise<void>;
   /** The session-update marker the runner writes when a query ends. */
   marker(off?: 'off'): Promise<void>;
   exit(status?: 'success' | 'error'): Promise<void>;
@@ -184,6 +190,20 @@ function runnerStarts(): void {
         chain = chain.then(() => onOutput!(output));
         return chain;
       };
+      const result = (
+        text: string | null,
+        turn: ContainerTurn | 'off' | undefined,
+        isError: boolean,
+      ): Promise<void> => {
+        const output: ContainerOutput = {
+          status: 'success',
+          result: text,
+          newSessionId: 'session-new',
+          ...(turn && turn !== 'off' ? { turn } : {}),
+          ...(isError ? { isError: true } : {}),
+        };
+        return emit(turn === 'off' ? attributionOff.stamp(output) : output);
+      };
       const container: FakeContainer = {
         startIds: startupInputIds(
           input,
@@ -191,15 +211,8 @@ function runnerStarts(): void {
         ),
         prompt: [input.prompt, ...drained.map((d) => d.text)].join('\n'),
         drain: () => drainFiles().map((d) => d.id),
-        result: (text, turn) => {
-          const output: ContainerOutput = {
-            status: 'success',
-            result: text,
-            newSessionId: 'session-new',
-            ...(turn && turn !== 'off' ? { turn } : {}),
-          };
-          return emit(turn === 'off' ? attributionOff.stamp(output) : output);
-        },
+        result: (text, turn) => result(text, turn, false),
+        error: (text, turn) => result(text, turn, true),
         marker: (off) => {
           const output: ContainerOutput = {
             status: 'success',
@@ -434,13 +447,13 @@ describe('a result that names the inputs it answered', () => {
     await a.result('It describes the method.', { inputs: [a.startIds[0]] });
     await userSays('m2', M2, NOW - 40_000);
     const [p2] = a.drain();
-    // The background-task nudge's turn: a reply, but to no message.
+    // A task notification's turn: a reply, but to no message.
     await a.result('The translation is still running.', {
       inputs: [],
       internal: true,
     });
     // m2's own turn is the one the limit refuses, so m2 goes back.
-    await a.result(LIMIT, { inputs: [p2] });
+    await a.error(LIMIT, { inputs: [p2] });
     await a.exit();
 
     expect(sendMessage.mock.calls.map((c) => c[1])).toContain(
@@ -477,7 +490,7 @@ describe('a result that names the inputs it answered', () => {
     await a.result('It covers the experiments.', { inputs: [p2] });
     await userSays('m3', M3, NOW - 20_000);
     const [p3] = a.drain();
-    await a.result(LIMIT, { inputs: [p3] });
+    await a.error(LIMIT, { inputs: [p3] });
     await a.exit();
 
     const b = await containerAfterReset();
@@ -498,7 +511,7 @@ describe('a result that names the inputs it answered', () => {
     await userSays('m3', M3, NOW - 20_000);
     const [p3] = a.drain();
     await a.marker();
-    await a.result(LIMIT, { inputs: [p3] });
+    await a.error(LIMIT, { inputs: [p3] });
     await a.exit();
 
     const b = await containerAfterReset();
@@ -517,7 +530,7 @@ describe('a result that names the inputs it answered', () => {
     await a.result('It covers the experiments.', { inputs: [p2] });
     await userSays('m3', M3, NOW - 20_000);
     const [p3] = a.drain();
-    await a.result(LIMIT, { inputs: [p3] });
+    await a.error(LIMIT, { inputs: [p3] });
     await a.exit();
 
     const b = await containerAfterReset();
@@ -537,7 +550,7 @@ describe('a result that names the inputs it answered', () => {
     });
     await userSays('m3', M3, NOW - 20_000);
     const [p3] = a.drain();
-    await a.result(LIMIT, { inputs: [p3] });
+    await a.error(LIMIT, { inputs: [p3] });
     await a.exit();
 
     const b = await containerAfterReset();
@@ -555,7 +568,7 @@ describe('a refusal with a prompt answered after the refused one', () => {
     // Sent during m1's last API call: its own turn, after m1's.
     const m2 = await userSays('m2', M2, NOW - 40_000);
     const [p2] = a.drain();
-    await a.result(LIMIT, { inputs: [a.startIds[0]] });
+    await a.error(LIMIT, { inputs: [a.startIds[0]] });
     // Extra usage let m2's turn through, answered through send_message.
     await a.result(null, { inputs: [p2] });
     await a.exit();
@@ -583,7 +596,7 @@ describe('a refusal with a prompt answered after the refused one', () => {
     await a.result(null, { inputs: [p2] });
     await userSays('m3', M3, NOW - 20_000);
     const [p3] = a.drain();
-    await a.result(LIMIT, { inputs: [p3] });
+    await a.error(LIMIT, { inputs: [p3] });
     await a.exit();
 
     const b = await containerAfterReset();
@@ -606,7 +619,7 @@ describe('a message a refusal held, sent again after the reset', () => {
     await a.result('It describes the method.', { inputs: [a.startIds[0]] });
     await userSays('m2', M2, NOW - 40_000);
     const [p2] = a.drain();
-    await a.result(LIMIT, { inputs: [p2] });
+    await a.error(LIMIT, { inputs: [p2] });
     await a.exit();
 
     const b = await containerAfterReset();
@@ -624,7 +637,7 @@ describe('a message a refusal held, sent again after the reset', () => {
     await a.result('It describes the method.', { inputs: [a.startIds[0]] });
     await userSays('m2', M2, NOW - 40_000);
     const [p2] = a.drain();
-    await a.result(LIMIT, { inputs: [p2] });
+    await a.error(LIMIT, { inputs: [p2] });
     await a.exit();
     // Sent during the window: never refused, so no earlier copy exists.
     await userSays('m3', M3, NOW - 20_000);
@@ -644,7 +657,7 @@ describe('a message a refusal held, sent again after the reset', () => {
     _setRegisteredGroups({ [CHAT]: MAIN_GROUP });
     await userSays('m1', M1, NOW - 60_000);
     const a = containers[0];
-    await a.result(LIMIT, { inputs: [a.startIds[0]] });
+    await a.error(LIMIT, { inputs: [a.startIds[0]] });
     await a.exit();
 
     const b = await containerAfterReset();
@@ -660,7 +673,7 @@ describe('a message a refusal held, sent again after the reset', () => {
     await a.result('It describes the method.', { inputs: [a.startIds[0]] });
     await userSays('m2', command, NOW - 40_000);
     const [p2] = a.drain();
-    await a.result(LIMIT, { inputs: [p2] });
+    await a.error(LIMIT, { inputs: [p2] });
     await a.exit();
 
     const b = await containerAfterReset();
@@ -1179,12 +1192,391 @@ describe('a container that exits with input no result answered', () => {
     await a.exit();
     const b = await containerOnRetry();
     expect(b.prompt).not.toContain(M2);
-    await b.result(LIMIT, { inputs: [b.startIds[0]] });
+    await b.error(LIMIT, { inputs: [b.startIds[0]] });
     await b.exit();
 
     const c = await containerAfterReset();
     expect(timesIn(c.prompt, M1)).toBe(1);
     expect(c.prompt).not.toContain(M2);
+  });
+});
+
+/** The session the `n`th container of the test was started with. */
+function sessionOf(n: number): string | undefined {
+  return vi.mocked(runContainerAgent).mock.calls[n][1].sessionId;
+}
+
+/** The text of every message sent to the chat, in order. */
+function sentTexts(): string[] {
+  return sendMessage.mock.calls.map((c) => c[1]);
+}
+
+/**
+ * The runner's output for a turn whose API stream broke, as the probe
+ * recorded it: flagged `isError`, the API error as its text.
+ */
+const BROKEN_STREAM = (
+  JSON.parse(
+    fs.readFileSync(
+      new URL(
+        '../container/agent-runner/test/turn-attribution-probe.json',
+        import.meta.url,
+      ),
+      'utf-8',
+    ),
+  ).outputs as (ContainerOutput & { case: string })[]
+).find((o) => o.case === 'stream broke after its acknowledgement')!;
+const API_ERROR = BROKEN_STREAM.result!;
+/** The CLI's error for a model the plan does not include. */
+const CREDITS =
+  'Fable 5.2 requires usage credits. Switch to another model to continue.';
+
+describe('an error result', () => {
+  /** Whether the host closed the container's input. */
+  const closed = () => fs.existsSync(path.join(inputDir, '_close'));
+
+  it('is what the runner writes for a broken stream', () => {
+    expect(BROKEN_STREAM).toMatchObject({ isError: true, status: 'success' });
+    expect(API_ERROR).toMatch(/^API Error: /);
+  });
+
+  it('is sent at once, never filed as a Q&A, and the exit puts its input back once', async () => {
+    await userSays('m1', M1, NOW - 60_000);
+    const a = containers[0];
+    await a.error(API_ERROR, { inputs: [a.startIds[0]] });
+    expect(sentTexts()).toEqual([API_ERROR]);
+    expect(worthFilingCheck).not.toHaveBeenCalledWith(API_ERROR);
+    expect(closed()).toBe(false);
+    await a.exit();
+
+    const b = await containerOnRetry();
+    expect(timesIn(b.prompt, M1)).toBe(1);
+    await b.result('It describes the method.', { inputs: [b.startIds[0]] });
+    await b.exit();
+    expect(sentTexts()).toEqual([API_ERROR, 'It describes the method.']);
+    await nothingRunsAgain();
+  });
+
+  it('leaves its container open, and is given up once a later input gets an answer: the user asked again', async () => {
+    await userSays('m1', M1, NOW - 60_000);
+    const a = containers[0];
+    await a.error(API_ERROR, { inputs: [a.startIds[0]] });
+    const m2 = await userSays('m2', `again: ${M1}`, NOW - 50_000);
+    const [p2] = a.drain();
+    expect(p2).toBeDefined();
+    await a.result('It describes the method.', { inputs: [p2] });
+    expect(closed()).toBe(false);
+    await vi.advanceTimersByTimeAsync(IDLE_TIMEOUT);
+    expect(closed()).toBe(true);
+    await a.exit('error');
+
+    expect(sentTexts()).toEqual([API_ERROR, 'It describes the method.']);
+    expect(cursor()).toBe(m2.timestamp);
+    await nothingRunsAgain();
+  });
+
+  it("goes back when it came after the container's last answer, not one given up before that answer", async () => {
+    await userSays('m1', M1, NOW - 60_000);
+    const a = containers[0];
+    await a.error(API_ERROR, { inputs: [a.startIds[0]] });
+    await userSays('m2', M2, NOW - 50_000);
+    const [p2] = a.drain();
+    await a.result('It covers section 3.', { inputs: [p2] });
+    await userSays('m3', M3, NOW - 40_000);
+    const [p3] = a.drain();
+    await a.error(API_ERROR, { inputs: [p3] });
+    await a.exit('error');
+
+    const b = await containerOnRetry();
+    expect(sessionOf(1)).toBe('session-new');
+    expect(timesIn(b.prompt, M3)).toBe(1);
+    expect(b.prompt).not.toContain(M1);
+    expect(b.prompt).not.toContain(M2);
+    await b.result('It covers the appendix.', { inputs: [b.startIds[0]] });
+    await b.exit();
+    await nothingRunsAgain();
+  });
+
+  it('is sent at once and closes nothing when a turn queued behind it starts a background agent', async () => {
+    await userSays('m1', M1, NOW - 60_000);
+    const a = containers[0];
+    await a.result('It describes the method.', { inputs: [a.startIds[0]] });
+    await userSays('m2', M2, NOW - 50_000);
+    const [p2] = a.drain();
+    await userSays('m3', M3, NOW - 45_000);
+    const [p3] = a.drain();
+    await a.error(API_ERROR, { inputs: [p2] });
+    // m3 was queued in the CLI: its turn dispatches a background agent.
+    await a.result('Dispatched the background work.', { inputs: [p3] });
+    await vi.advanceTimersByTimeAsync(20 * 60_000);
+    await userSays('m4', M4, NOW - 40_000);
+    const [p4] = a.drain();
+    expect(p4).toBeDefined();
+    await a.result('It covers the related work.', { inputs: [p4] });
+    await a.result('The background work finished.', {
+      inputs: [],
+      internal: true,
+    });
+    expect(closed()).toBe(false);
+    expect(containers).toHaveLength(1);
+    expect(sentTexts()).toEqual([
+      'It describes the method.',
+      API_ERROR,
+      'Dispatched the background work.',
+      'It covers the related work.',
+      'The background work finished.',
+    ]);
+    await a.exit();
+    await nothingRunsAgain();
+  });
+
+  it('is sent at once and closes nothing when the notification turn after it starts another background agent', async () => {
+    await userSays('m1', M1, NOW - 60_000);
+    const a = containers[0];
+    await a.result('Dispatched the first background task.', {
+      inputs: [a.startIds[0]],
+    });
+    await userSays('m2', M2, NOW - 50_000);
+    const [p2] = a.drain();
+    await a.error(API_ERROR, { inputs: [p2] });
+    // The first task's notification: its turn dispatches a second one.
+    await a.result(
+      '<internal>The first task is done; dispatched the second.</internal>',
+      { inputs: [], internal: true },
+    );
+    await vi.advanceTimersByTimeAsync(15 * 60_000);
+    await userSays('m3', M3, NOW - 40_000);
+    const [p3] = a.drain();
+    expect(p3).toBeDefined();
+    await a.result('It covers the appendix.', { inputs: [p3] });
+    await a.result('The second task is done.', {
+      inputs: [],
+      internal: true,
+    });
+    expect(closed()).toBe(false);
+    expect(containers).toHaveLength(1);
+    expect(sentTexts()).toEqual([
+      'Dispatched the first background task.',
+      API_ERROR,
+      'It covers the appendix.',
+      'The second task is done.',
+    ]);
+    await a.exit();
+    await nothingRunsAgain();
+  });
+
+  it('keeps the session for the retry its exit puts back, though the CLI exits 1', async () => {
+    await userSays('m1', M1, NOW - 60_000);
+    const a = containers[0];
+    await a.error(API_ERROR, { inputs: [a.startIds[0]] });
+    await vi.advanceTimersByTimeAsync(IDLE_TIMEOUT);
+    expect(closed()).toBe(true);
+    // The CLI exits 1 once its input closes after an error result.
+    await a.exit('error');
+
+    const b = await containerOnRetry();
+    expect(sessionOf(1)).toBe('session-new');
+    expect(timesIn(b.prompt, M1)).toBe(1);
+  });
+
+  it('given up on the retry, drops the session as an error exit does', async () => {
+    await userSays('m1', M1, NOW - 60_000);
+    const a = containers[0];
+    await a.error(API_ERROR, { inputs: [a.startIds[0]] });
+    await a.exit('error');
+    const b = await containerOnRetry();
+    await b.error(API_ERROR, { inputs: [b.startIds[0]] });
+    await b.exit('error');
+
+    await userSays('m2', M2, NOW - 30_000);
+    expect(sessionOf(2)).toBeUndefined();
+  });
+
+  it('keeps no session on an error exit that puts back only an input no error result named', async () => {
+    await userSays('m1', M1, NOW - 60_000);
+    const a = containers[0];
+    // Taken, and the container dies before any result.
+    await a.exit('error');
+
+    await containerOnRetry();
+    expect(sessionOf(1)).toBeUndefined();
+  });
+
+  it('on the retry of an input put back, is sent again, and the input is given up', async () => {
+    const m1 = await userSays('m1', M1, NOW - 60_000);
+    const a = containers[0];
+    await a.error(API_ERROR, { inputs: [a.startIds[0]] });
+    await a.exit();
+    const b = await containerOnRetry();
+    await b.error(API_ERROR, { inputs: [b.startIds[0]] });
+    await b.exit();
+
+    expect(sentTexts()).toEqual([API_ERROR, API_ERROR]);
+    expect(cursor()).toBe(m1.timestamp);
+    await nothingRunsAgain();
+  });
+
+  it('settles none of the inputs merged into its turn, and the retry runs them, not an input answered before it', async () => {
+    await userSays('m1', M1, NOW - 60_000);
+    const a = containers[0];
+    await a.result('It describes the method.', { inputs: [a.startIds[0]] });
+    await userSays('m2', M2, NOW - 50_000);
+    const [p2] = a.drain();
+    await userSays('m3', M3, NOW - 40_000);
+    const [p3] = a.drain();
+    await a.error(API_ERROR, { inputs: [p2, p3] });
+    await a.exit('error');
+
+    const b = await containerOnRetry();
+    expect(timesIn(b.prompt, M2)).toBe(1);
+    expect(timesIn(b.prompt, M3)).toBe(1);
+    expect(b.prompt).not.toContain(M1);
+  });
+
+  it('on a turn no input started, is sent and puts nothing back', async () => {
+    const m1 = await userSays('m1', M1, NOW - 60_000);
+    const a = containers[0];
+    await a.result('Dispatched the background work.', {
+      inputs: [a.startIds[0]],
+    });
+    // The CLI's own turn for a background agent's notification.
+    await a.error(API_ERROR, { inputs: [], internal: true });
+    await a.exit();
+
+    expect(sentTexts()).toEqual(['Dispatched the background work.', API_ERROR]);
+    expect(cursor()).toBe(m1.timestamp);
+    await nothingRunsAgain();
+  });
+
+  it('is not given up by a turn no input started: its input still goes back', async () => {
+    await userSays('m1', M1, NOW - 60_000);
+    const a = containers[0];
+    await a.error(API_ERROR, { inputs: [a.startIds[0]] });
+    await a.result('The background work finished.', {
+      inputs: [],
+      internal: true,
+    });
+    await a.exit();
+
+    const b = await containerOnRetry();
+    expect(timesIn(b.prompt, M1)).toBe(1);
+  });
+
+  it('delivered after its run ended, is sent: nothing puts its input back', async () => {
+    await userSays('m1', M1, NOW - 60_000);
+    const a = containers[0];
+    await a.result('It describes the method.', { inputs: [a.startIds[0]] });
+    await userSays('m2', M2, NOW - 50_000);
+    const [p2] = a.drain();
+    let release!: () => void;
+    sendMessage.mockImplementationOnce(
+      () => new Promise<void>((resolve) => (release = resolve)),
+    );
+    void a.result('It covers the experiments.', { inputs: [p2] });
+    await userSays('m3', M3, NOW - 40_000);
+    const [p3] = a.drain();
+    void a.error(API_ERROR, { inputs: [p3] });
+    await a.exit();
+    await vi.advanceTimersByTimeAsync(SETTLE_BOUND);
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(sentTexts()).toEqual([
+      'It describes the method.',
+      'It covers the experiments.',
+      API_ERROR,
+    ]);
+    await nothingRunsAgain();
+  });
+
+  it('for a model that requires usage credits, opens no window and takes the same path', async () => {
+    const m1 = await userSays('m1', M1, NOW - 60_000);
+    const a = containers[0];
+    await a.error(CREDITS, { inputs: [a.startIds[0]] });
+    await a.exit();
+    expect(sentTexts()).toEqual([CREDITS]);
+    expect(getRouterState('usage_limited_until') || null).toBeNull();
+
+    const b = await containerOnRetry();
+    await b.error(CREDITS, { inputs: [b.startIds[0]] });
+    await b.exit();
+    expect(sentTexts()).toEqual([CREDITS, CREDITS]);
+    expect(cursor()).toBe(m1.timestamp);
+    await nothingRunsAgain();
+  });
+
+  it('is sent as before once the runner turned attribution off: nothing can go back', async () => {
+    await userSays('m1', M1, NOW - 60_000);
+    const a = containers[0];
+    await a.error(API_ERROR, 'off');
+    await a.exit();
+
+    expect(sentTexts()).toEqual([API_ERROR]);
+    await nothingRunsAgain();
+  });
+
+  it('counts as answered once attribution turns off: a later answer settles the next input, and a refusal holds only its own', async () => {
+    await userSays('m1', M1, NOW - 60_000);
+    const a = containers[0];
+    await a.error(API_ERROR, { inputs: [a.startIds[0]] });
+    await userSays('m2', M2, NOW - 50_000);
+    a.drain();
+    await a.result('It covers section 3.', 'off');
+    await userSays('m3', M3, NOW - 40_000);
+    a.drain();
+    await a.error(LIMIT, 'off');
+    await a.exit('error');
+
+    const c = await containerAfterReset();
+    expect(timesIn(c.prompt, M3)).toBe(1);
+    expect(c.prompt).not.toContain(M1);
+    expect(c.prompt).not.toContain(M2);
+  });
+});
+
+describe('a run that throws before its container starts', () => {
+  it('is retried in the session the group kept', async () => {
+    vi.mocked(runContainerAgent).mockImplementationOnce(async () => {
+      throw new Error('ENOSPC: no space left on device, mkdir');
+    });
+    await userSays('m1', M1, NOW - 60_000);
+    expect(containers).toHaveLength(0);
+
+    const b = await containerOnRetry();
+    expect(sessionOf(0)).toBe('session-old');
+    expect(sessionOf(1)).toBe('session-old');
+    expect(timesIn(b.prompt, M1)).toBe(1);
+  });
+});
+
+describe('an answer worded like a refusal, not flagged as an error', () => {
+  it('lets the run store its session', async () => {
+    deleteSession('main');
+    _loadState();
+    await userSays('m1', M1, NOW - 60_000);
+    const a = containers[0];
+    await a.result(
+      "You've hit your Notion API rate limit, so I paused the upload.",
+      { inputs: [a.startIds[0]] },
+    );
+    await a.exit();
+
+    await userSays('m2', M2, NOW - 30_000);
+    expect(sessionOf(1)).toBe('session-new');
+  });
+
+  it('is sent and settles its input, with no window opened', async () => {
+    const text =
+      "You've hit your Notion API rate limit, so I paused the upload.";
+    const m1 = await userSays('m1', M1, NOW - 60_000);
+    const a = containers[0];
+    await a.result(text, { inputs: [a.startIds[0]] });
+    await a.exit();
+
+    expect(sentTexts()).toEqual([text]);
+    expect(getRouterState('usage_limited_until') || null).toBeNull();
+    expect(cursor()).toBe(m1.timestamp);
+    await nothingRunsAgain();
   });
 });
 
@@ -1214,7 +1606,7 @@ describe('an input file an earlier container left', () => {
 
   it('has it delivered again when the turn that took it is refused', async () => {
     const { b, m3 } = await drainedLeftover();
-    await b.result(LIMIT, { inputs: b.startIds });
+    await b.error(LIMIT, { inputs: b.startIds });
     await b.exit();
 
     const c = await containerAfterReset();
@@ -1268,7 +1660,7 @@ describe('an input file an earlier container left', () => {
     await b.result('Both answered.');
     await userSays('m4', M4, NOW - 30_000);
     b.drain();
-    await b.result(LIMIT);
+    await b.error(LIMIT);
     await b.exit();
 
     // The old rule: the answer settled the start-up push, leftover and all.
@@ -1299,7 +1691,7 @@ describe('an input file an earlier container left', () => {
     await b.result('Section 3 and the appendix, answered.', {
       inputs: [p3, leftover],
     });
-    await b.result(LIMIT, { inputs: [p4] });
+    await b.error(LIMIT, { inputs: [p4] });
     await b.exit();
 
     const c = await containerAfterReset();
@@ -1641,7 +2033,7 @@ describe('a container whose results carry no turn', () => {
     a.drain();
     // The oldest open prompt (m2) takes it, whichever it answered.
     await a.result('It covers the experiments.', 'off');
-    await a.result(LIMIT, 'off');
+    await a.error(LIMIT, 'off');
     await a.exit();
 
     const b = await containerAfterReset();
@@ -1660,7 +2052,7 @@ describe('a container whose results carry no turn', () => {
     await a.result('It covers the experiments.');
     await userSays('m3', M3, NOW - 20_000);
     a.drain();
-    await a.result(LIMIT);
+    await a.error(LIMIT);
     await a.exit();
 
     const b = await containerAfterReset();

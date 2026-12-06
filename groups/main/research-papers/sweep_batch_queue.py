@@ -7,10 +7,10 @@ Why this exists
 `papers_queue.json` is owned by an agent running INSIDE a container, and the
 dispatcher pattern (groups/main/CLAUDE.md) has it fan out background subagents and
 then *wait* for their task_notifications. That works in INTERACTIVE mode, where an
-incoming WhatsApp message re-invokes the agent. It does NOT work for a SCHEDULED
-task: task-scheduler closes the container's stdin, so the agent gets exactly ONE
-turn — the moment it finishes its turn to "wait", the container exits and every
-in-flight subagent dies with it.
+incoming WhatsApp message re-invokes the agent. A SCHEDULED task takes no
+messages: task-scheduler closes the container's input after its first turn, and the
+CLI exits once no background subagent is running, having run a turn for each one's
+notification (docs/SPEC.md, "How Scheduling Works").
 
 Observed twice, in two different ways:
   * a watchdog restart detached the batch's containers mid-run (fixed separately by
@@ -30,11 +30,11 @@ outside the container, on the same timer as the other healers:
               containers are gone) and schedule a resume task, which the scheduler
               runs in a fresh container.
 
-The resume prompt it writes is the important half: it tells the agent to POLL its
-background subagents to completion instead of ending its turn, because ending the
-turn is what kills them (see RESUME_PROMPT).
+The resume prompt it writes tells the agent to end each turn after dispatching and
+to carry the batch on in the turn each subagent's notification starts (see
+RESUME_PROMPT).
 
-Polling to completion exposed a third limit: one session cannot hold a whole batch.
+A third limit: one session cannot hold a whole batch.
 A scheduled run is capped at 50 turns by the runner, and two resumes each stopped
 there after about 10 papers with 3 subagents still in flight. So each resume gets a
 session-sized chunk: BATCH_CHUNK papers, or fewer when NotebookLM's live budget
@@ -124,31 +124,32 @@ RESUME_PROMPT = f"""[배치 자동 재개]
 
 중단된 논문 배치를 이어서 처리한다. 큐: {QUEUE_IN_CONTAINER}
 groups/main/CLAUDE.md의 "Paper Processing (Background Subagent Dispatcher)"를 따르되,
-아래 **턴 유지 규칙**이 그것보다 우선한다.
+아래 **턴 규칙**이 그것보다 우선한다.
 
-🚨 턴 유지 규칙 (이걸 어기면 배치가 또 죽는다)
-이 세션은 예약 실행이라 stdin이 닫힌 one-shot 컨테이너다. 네가 턴을 끝내는 순간
-컨테이너가 종료되고 **백그라운드 subagent가 전부 같이 죽는다.** 실제로 이전 재개
-시도가 subagent 3개를 띄운 뒤 "task_notification을 기다리겠다"며 턴을 끝냈고, 그
-대로 배치가 이틀간 멈췄다. 그러니:
+🚨 턴 규칙
+이 세션은 예약 실행이라 메시지를 받지 않는 컨테이너다. 네 턴이 끝나면 곧 입력이
+닫히지만, CLI는 백그라운드 subagent가 모두 끝날 때까지 기다리고, subagent 하나가
+끝날 때마다 그 `<task-notification>`으로 네 턴을 새로 시작한다. 그러니:
 
-- 작업이 하나라도 진행 중이면 **절대 턴을 끝내지 마라.** "기다리겠다"고 말하고
-  응답을 마치는 것은 금지다.
-- 대신 in_progress인 모든 task에 대해 `TaskOutput(task_id)`를 **반복 호출**하며
-  완료될 때까지 능동적으로 폴링해라. (조회 간격이 필요하면 짧게 sleep)
-- 하나가 끝나면 결과를 큐에 반영하고 즉시 다음 pending을 dispatch한 뒤 다시 폴링.
-- **큐가 완전히 빌 때까지(pending=0 이고 in_progress=0) 이 루프를 유지**한 다음에만
-  최종 요약을 보내고 턴을 끝내라.
+- dispatch한 뒤에는 턴을 끝내라. 기다리거나 확인하려고 턴을 붙잡지 마라.
+  subagent를 조회하는 도구는 없고, 필요도 없다. 출력 파일도 읽지 마라.
+- 알림으로 시작된 턴에서 `<result>`의 마지막 줄 JSON을 읽어 `<task-id>`가 같은
+  큐 항목에 반영하고, 즉시 다음 pending을 dispatch한 뒤 턴을 끝내라.
+- 턴마다 네 텍스트는 사용자에게 전달된다(`<internal>` 안은 빼고). 마지막으로
+  dispatch한 subagent가 보고할 때까지, subagent를 dispatch하는 이 첫 턴과 각 알림
+  턴의 텍스트 전체를 `<internal>` 안에 넣어라.
+- **큐가 완전히 빌 때까지(pending=0 이고 in_progress=0)** 이를 반복한 다음에만
+  최종 요약 하나를 보내라(절차 5의 send_message, 그 턴의 텍스트도 `<internal>` 안에).
 
 절차
 1. 큐를 읽는다. 새로 논문을 추가(ingest)하지 말고 이미 있는 pending만 처리한다.
 2. in_progress가 3개 미만이고 pending이 남아있는 동안: pending 하나를 in_progress로
    바꿔 큐에 저장하고 Task(subagent_type:"general-purpose", run_in_background:true)로
-   subagent 1개를 dispatch한 뒤 반환된 task_id를 큐에 기록한다.
+   subagent 1개를 dispatch한 뒤 반환된 agentId를 task_id로 큐에 기록한다.
 3. subagent는 Subagent Prompt Template을 그대로 따른다 — **DEDUP CHECK 먼저**(이미
    Notion에 있으면 재번역 없이 done), NotebookLM 섹션별 전문 번역, 그림/표 주입,
    collect_papers.py --add-paper로 페이지 생성, verify_sections.py exit 0 확인.
-4. 위 턴 유지 규칙대로 폴링하며 끝까지 진행한다.
+4. 위 턴 규칙대로 알림마다 이어서 끝까지 진행한다.
 5. 전부 끝나면 결과 요약을 send_message로 보내고 큐 파일을 삭제한다. 큐 파일 삭제는
    그대로 맞다 — 이 큐에는 한 세션 분량만 들어 있고, 나머지 논문은 호스트가 따로
    보관하다가 다음 세션에 자동으로 넘긴다. 큐의 "backlog_remaining" 값이 0보다 크면

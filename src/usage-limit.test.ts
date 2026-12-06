@@ -120,12 +120,12 @@ describe('classifyUsageLimit', () => {
 
   it('recognises every refusal the CLI words, not only the plain one', () => {
     // 21:00 on Oct 13 in Seoul. These are the CLI's rejected-request sentences
-    // for the session, weekly and per-model limits and for spent extra usage.
+    // for the 5-hour, weekly and per-model limits and for spent usage credits.
     const now = '2026-10-13T12:00:00.000Z';
     const tonight = '2026-10-13T14:00:00.000Z';
     const inThreeDays = '2026-10-16T14:00:00.000Z';
     for (const [text, reset] of [
-      ["You've hit your session limit · resets 11pm (Asia/Seoul)", tonight],
+      ["You've hit your 5-hour limit · resets 11pm (Asia/Seoul)", tonight],
       [
         "You've hit your weekly limit · resets Oct 16, 11pm (Asia/Seoul)",
         inThreeDays,
@@ -135,11 +135,11 @@ describe('classifyUsageLimit', () => {
         inThreeDays,
       ],
       [
-        "You've hit your Sonnet limit · resets Oct 16, 11pm (Asia/Seoul)",
+        "You've hit your Sonnet limit · resets Oct 16, 11pm (Asia/Seoul) · progress saved",
         inThreeDays,
       ],
       ["You've hit your usage limit · resets 11pm (Asia/Seoul)", tonight],
-      ["You're out of extra usage · resets 11pm (Asia/Seoul)", tonight],
+      ["You're out of usage credits · resets 11pm (Asia/Seoul)", tonight],
     ]) {
       expect(resetOf(text, now), text).toBe(reset);
     }
@@ -148,9 +148,22 @@ describe('classifyUsageLimit', () => {
   it('leaves the CLI warnings alone: the request behind them still runs', () => {
     const now = '2026-10-13T12:00:00.000Z';
     for (const text of [
-      "You've used 90% of your session limit · resets 11pm (Asia/Seoul)",
-      "You're close to your extra usage spending limit",
-      "You're now using extra usage · Your session limit resets 11pm (Asia/Seoul)",
+      "You've used 90% of your 5-hour limit · resets 11pm (Asia/Seoul)",
+      "You're close to your usage credit limit",
+      'Approaching usage credits · resets 11pm (Asia/Seoul)',
+    ]) {
+      expect(resetOf(text, now), text).toBeNull();
+    }
+  });
+
+  it('leaves a model that requires usage credits alone: waiting does not clear it', () => {
+    // The CLI's message for a model the plan does not include, from its
+    // credits-required builder: an error result like any other, not a window
+    // to wait out.
+    const now = '2026-10-13T12:00:00.000Z';
+    for (const text of [
+      'Fable 5.2 requires usage credits. Switch to another model to continue.',
+      'Opus requires usage credits. Switch to another model to continue.',
     ]) {
       expect(resetOf(text, now), text).toBeNull();
     }
@@ -171,29 +184,43 @@ describe('classifyUsageLimit', () => {
 
 describe('isAgentAnswer', () => {
   it('takes text the agent wrote, internal or not, as an answer', () => {
-    expect(isAgentAnswer('Section 3 is translated and uploaded.')).toBe(true);
-    expect(isAgentAnswer('<internal>acked, dispatched</internal>')).toBe(true);
+    expect(isAgentAnswer('Section 3 is translated and uploaded.', false)).toBe(
+      true,
+    );
+    expect(isAgentAnswer('<internal>acked, dispatched</internal>', false)).toBe(
+      true,
+    );
     // Quoting an error is not being one.
-    expect(isAgentAnswer('The run failed with "API Error: 500".')).toBe(true);
+    expect(isAgentAnswer('The run failed with "API Error: 500".', false)).toBe(
+      true,
+    );
   });
 
-  it('does not take the refusal, an empty result or an API error as one', () => {
-    // The runner forwards is_error results as successes, so these arrive as
-    // result text. None of them shows the limit let a request through. Every
-    // other error the CLI can write is in usage-limit-cli.test.ts.
+  it('does not take an empty result or an error, the refusal included, as one', () => {
+    for (const text of ['', '   ']) {
+      expect(isAgentAnswer(text, false), text).toBe(false);
+    }
+    expect(isAgentAnswer(null, false)).toBe(false);
+    // The SDK flags an error result is_error, and the runner forwards it. The
+    // CLI's refusal is one.
     for (const text of [
       WITH_DATE,
-      "You're out of extra usage · resets 11pm (Asia/Seoul)",
-      '',
-      '   ',
+      "You're out of usage credits · resets 11pm (Asia/Seoul)",
       'API Error: 500 {"type":"error","error":{"type":"api_error"}}',
       'API Error: Rate limit reached',
-      'API Error: ',
-      '  Request timed out\n',
+      'Request timed out',
     ]) {
-      expect(isAgentAnswer(text), text).toBe(false);
+      expect(isAgentAnswer(text, true), text).toBe(false);
     }
-    expect(isAgentAnswer(null)).toBe(false);
+  });
+
+  it('takes an unflagged answer worded like a refusal as an answer', () => {
+    for (const text of [
+      "You've hit your Notion API rate limit, so I paused the upload.",
+      "You've hit your daily paper limit of 5.",
+    ]) {
+      expect(isAgentAnswer(text, false), text).toBe(true);
+    }
   });
 });
 
@@ -398,29 +425,33 @@ describe('closeUsageLimitOnAnswer', () => {
 
   it('closes an open window when a request gets through', () => {
     recordUsageLimit(WITH_DATE, now, SEOUL, 'en');
-    expect(closeUsageLimitOnAnswer('Section 3 is uploaded.', later)).toBe(true);
+    expect(
+      closeUsageLimitOnAnswer('Section 3 is uploaded.', false, later),
+    ).toBe(true);
     expect(usageLimitHeldUntil(later)).toBeNull();
     expect(usageLimitResetsAt(later)).toBeNull();
   });
 
   it('leaves the window open on a refusal or an API error', () => {
     recordUsageLimit(WITH_DATE, now, SEOUL, 'en');
-    expect(closeUsageLimitOnAnswer(WITH_DATE, later)).toBe(false);
+    expect(closeUsageLimitOnAnswer(WITH_DATE, true, later)).toBe(false);
     expect(
-      closeUsageLimitOnAnswer('API Error: Rate limit reached', later),
+      closeUsageLimitOnAnswer('API Error: Rate limit reached', true, later),
     ).toBe(false);
-    expect(closeUsageLimitOnAnswer(null, later)).toBe(false);
+    expect(closeUsageLimitOnAnswer(null, false, later)).toBe(false);
     expect(usageLimitHeldUntil(later)).not.toBeNull();
   });
 
   it('reports nothing closed when no window is open', () => {
-    expect(closeUsageLimitOnAnswer('Section 3 is uploaded.', now)).toBe(false);
+    expect(closeUsageLimitOnAnswer('Section 3 is uploaded.', false, now)).toBe(
+      false,
+    );
   });
 
   it('does not announce the window again when the next request is refused', () => {
     // A close on a stray answer costs one refused retry, and only that.
     expect(recordUsageLimit(WITH_DATE, now, SEOUL, 'en')?.notice).toBeTruthy();
-    closeUsageLimitOnAnswer('Section 3 is uploaded.', later);
+    closeUsageLimitOnAnswer('Section 3 is uploaded.', false, later);
     const again = recordUsageLimit(WITH_DATE, later, SEOUL, 'en');
     expect(again?.notice).toBeNull();
     expect(usageLimitHeldUntil(later)).not.toBeNull();
@@ -428,7 +459,7 @@ describe('closeUsageLimitOnAnswer', () => {
 
   it('stays silent within ten minutes of the close, and for the rest of that window', () => {
     recordUsageLimit(WITH_DATE, now, SEOUL, 'en');
-    closeUsageLimitOnAnswer('Section 3 is uploaded.', later);
+    closeUsageLimitOnAnswer('Section 3 is uploaded.', false, later);
     const retry = new Date(later.getTime() + 9 * 60_000);
     expect(recordUsageLimit(WITH_DATE, retry, SEOUL, 'en')?.notice).toBeNull();
     // The window is open again, so a later refusal is still this window's.
@@ -441,7 +472,7 @@ describe('closeUsageLimitOnAnswer', () => {
     // hour until the reset the user was told.
     const reset = Date.parse('2026-10-14T01:00:00.000Z');
     recordUsageLimit(WITH_DATE, now, SEOUL, 'en'); // 10am tomorrow
-    closeUsageLimitOnAnswer('Section 3 is uploaded.', later);
+    closeUsageLimitOnAnswer('Section 3 is uploaded.', false, later);
     const retry = new Date(later.getTime() + 5 * 60_000);
     const hit = recordUsageLimit("You've hit your limit", retry, SEOUL, 'en');
     expect(hit?.notice).toBeNull();
@@ -451,7 +482,7 @@ describe('closeUsageLimitOnAnswer', () => {
 
   it('guesses an hour for a window that opens well after the close', () => {
     recordUsageLimit(WITH_DATE, now, SEOUL, 'en');
-    closeUsageLimitOnAnswer('Section 3 is uploaded.', later);
+    closeUsageLimitOnAnswer('Section 3 is uploaded.', false, later);
     const reopened = new Date(later.getTime() + 11 * 60_000);
     const hit = recordUsageLimit(
       "You've hit your limit",
@@ -467,10 +498,10 @@ describe('closeUsageLimitOnAnswer', () => {
     // The user saw the bot answer again; without a word, a new window would
     // look like it had stopped. Its reset is still before the announced one.
     recordUsageLimit(WITH_DATE, now, SEOUL, 'en'); // 10am tomorrow
-    closeUsageLimitOnAnswer('Section 3 is uploaded.', later);
+    closeUsageLimitOnAnswer('Section 3 is uploaded.', false, later);
     const reopened = new Date(later.getTime() + 11 * 60_000);
     const hit = recordUsageLimit(
-      "You're out of extra usage · resets 1am (Asia/Seoul)",
+      "You're out of usage credits · resets 1am (Asia/Seoul)",
       reopened,
       SEOUL,
       'en',

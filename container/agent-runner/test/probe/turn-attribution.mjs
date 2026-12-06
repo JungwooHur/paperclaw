@@ -3,41 +3,52 @@
 //
 // A fake Messages API on 127.0.0.1 answers the CLI. The runner compiled to
 // /tmp/dist gets its prompt on stdin and its follow-ups as IPC files, each
-// written at the moment its case needs: after an output, or, timed off the
-// fake API, while a tool runs or during a turn's last API call. Every output
-// the runner writes is recorded under the case that produced it. The CLI's
-// home carries the settings.json every group is seeded with (agent teams on)
-// and one user skill, for the slash-command cases. Two turns fail after the
-// CLI acknowledged their prompt, one on a scheduled run's maxTurns and one on
-// an API stream that breaks after a tool call, and the follow-up after each
-// answers with the history its request carried. The last container runs
-// the CLI through a `node` that drops --replay-user-messages, so replay is
-// broken there, with no switch in the runner. Two containers show what a
-// usage-limit refusal leaves in the session: the first is refused, and the
-// second resumes the session the host keeps, with the refused message sent
-// again. One more case drives the SDK
-// directly, as the runner never reuses a uuid: what the CLI does with a push
-// under a uuid it has already seen. Last, it reads out of the CLI bundle the
-// prompt the CLI injects when its input closes while teammates are up, which
-// no case here makes it send.
+// written at the moment its case needs: after an output, or, timed off the fake
+// API, while a tool runs or during a turn's last API call. Every output the
+// runner writes is recorded under the case that produced it. The CLI's home
+// carries the settings.json every group is seeded with (agent teams on) and one
+// user skill, for the slash-command cases. Two turns fail after the CLI
+// acknowledged their prompt, one on a scheduled run's maxTurns and one on an
+// API stream that breaks after a tool call, and the follow-up after each
+// answers with the history its request carried. A turn runs the CLI's task list
+// tools, and turns run a shell call long enough for the CLI to report it as a
+// foreground task. Background agents finish while a host turn runs, with a bare
+// command queued behind each one's notification. A scheduled run's input
+// closes while the background agent its turn dispatched runs. The last two
+// containers run the CLI through a wrapper that drops --replay-user-messages,
+// so replay is broken there, with no switch in the runner. The runner's log gives the tools the CLI offered it. Two
+// containers show what a usage-limit refusal leaves in the session: the first
+// is refused, and the second resumes the session the host keeps, with the
+// refused message sent again. One more case drives the SDK directly, as the
+// runner never reuses a uuid: what the CLI does with a push under a uuid it has
+// already seen. Last, it reads out of the CLI's code the prompt the CLI injects
+// when its input closes while teammates are up, which no case here makes it
+// send.
 import http from 'http';
 import { spawn } from 'child_process';
 import { randomUUID } from 'crypto';
 import fs from 'fs';
+import { createRequire } from 'module';
 import path from 'path';
 
+import { cliModules } from './cli-modules.mjs';
 import { sourceHash } from './source-hash.mjs';
 
 const RUNNER = '/tmp/dist/index.js';
-const SDK_PACKAGE = '/app/node_modules/@anthropic-ai/claude-agent-sdk/package.json';
-const SDK_MODULE = '/app/node_modules/@anthropic-ai/claude-agent-sdk/sdk.mjs';
-const SDK_CLI = '/app/node_modules/@anthropic-ai/claude-agent-sdk/cli.js';
+const NODE_MODULES = '/app/node_modules';
+const SDK = '@anthropic-ai/claude-agent-sdk';
+const SDK_PACKAGE = `${NODE_MODULES}/${SDK}/package.json`;
+const SDK_MODULE = `${NODE_MODULES}/${SDK}/sdk.mjs`;
+/** The platform package holding the native CLI the SDK spawns. */
+const CLI_PACKAGE = `${SDK}-linux-${process.arch}`;
+const SDK_CLI = createRequire(SDK_PACKAGE).resolve(`${CLI_PACKAGE}/claude`);
 const IPC_INPUT_DIR = '/workspace/ipc/input';
 const PORT = 8787;
 const MODEL = 'claude-sonnet-4-5-20250929';
+/** How the CLI heads the prompt of a task notification. */
+const TASK_NOTIFICATION = '[SYSTEM NOTIFICATION - NOT USER INPUT]';
 const OUTPUT_START = '---PAPERCLAW_OUTPUT_START---';
 const OUTPUT_END = '---PAPERCLAW_OUTPUT_END---';
-// The runner nudges after 60 s parked with a background task outstanding.
 const TIMEOUT_MS = 330_000;
 
 const t0 = Date.now();
@@ -145,6 +156,21 @@ function lastToolName(msgs) {
 const tool = (name, input) => ({ type: 'tool_use', name, input });
 const MAX_TURNS_GLOB = 'probe-max-turns-*';
 const BROKEN_COMMAND = 'echo before the stream breaks';
+/** A shell call the CLI reports as a foreground task: it runs past 3 s. */
+const LONG_COMMAND = tool('Bash', { command: 'sleep 5', description: 'long foreground command' });
+/** The tool calls of the task list turn, in order: each follows the last one's result. */
+const TASK_TOOLS = [
+  tool('ToolSearch', { query: 'select:TaskCreate,TaskUpdate,TaskGet,TaskList', max_results: 5 }),
+  tool('TaskCreate', { subject: 'probe task', description: 'a task list entry' }),
+  tool('TaskUpdate', { taskId: '1', status: 'in_progress' }),
+  tool('TaskGet', { taskId: '1' }),
+  tool('TaskList', {}),
+];
+/** How many tool results in a request the CLI flagged as errors. */
+function toolErrors(msgs) {
+  return msgs.flatMap((m) => (Array.isArray(m.content) ? m.content : []))
+    .filter((c) => c.type === 'tool_result' && c.is_error).length;
+}
 /** The input of the last tool call in the conversation. */
 function lastToolInput(msgs) {
   for (let i = msgs.length - 1; i >= 0; i--) {
@@ -162,15 +188,17 @@ function partName(t) {
 
 /**
  * What a request carried, message by message: its role and each block, a
- * text by its marker, else by its first words. A tool call and its result
- * repeated back to back are counted, not listed.
+ * text by its marker, else by its first words, the CLI's reminders left out
+ * of a message that holds anything else. A tool call and its result repeated
+ * back to back are counted, not listed.
  */
 function historyOf(msgs) {
   const items = msgs.map((m) => {
     const parts = Array.isArray(m.content)
       ? m.content.map((c) => (c.type === 'text' ? partName(c.text) : c.type))
       : [partName(String(m.content))];
-    return `${m.role} ${parts.join('+')}`;
+    const shown = parts.filter((p) => p !== 'reminder');
+    return `${m.role} ${(shown.length > 0 ? shown : parts).join('+')}`;
   });
   const out = [];
   for (let i = 0; i < items.length;) {
@@ -189,8 +217,8 @@ function historyOf(msgs) {
 const once = new Set();
 // While the reused-uuid case runs: every marker any request carried.
 let modelSaw = null;
-// The running container's command that must land behind a team message.
-let behindTeam = null;
+// The running container's command that must land behind a notification turn.
+let behindNotification = null;
 
 function reply(b) {
   const msgs = b.messages || [];
@@ -210,20 +238,12 @@ function reply(b) {
   if (!afterTool && lastText.includes('PROBE-SKILLBODY')) {
     return { blocks: [text('ANSWER skill body')] };
   }
-  // The lead's turn for a member going idle.
-  if (lastText.includes('idle_notification')) return { blocks: [text('ANSWER team message')] };
-  // An agent-team member: answers once, then goes idle, which messages the lead.
-  // Slow, so the lead's turn is over when the member's message arrives.
-  if (textOf(msgs[0]?.content).includes('TEAMMATE-WORK')) return { blocks: [text('TM-DONE')], delayMs: 2000 };
-  if (afterTool && lastToolName(msgs) === 'TeamCreate') {
-    return {
-      blocks: [tool('Task', {
-        description: 'teammate', prompt: 'TEAMMATE-WORK say done',
-        subagent_type: 'general-purpose', name: 'mate', team_name: 'probe-team',
-      })],
-      stop: 'tool_use',
-    };
+  // A turn the CLI runs for a background agent that finished.
+  if (marker === 'none' && lastText.includes(TASK_NOTIFICATION)) {
+    return { blocks: [text('ANSWER task notification')] };
   }
+  // A background agent that answers once, 2 s after its dispatch.
+  if (textOf(msgs[0]?.content).includes('QUICK-WORK')) return { blocks: [text('QUICK-DONE')], delayMs: 2000 };
   // A follow-up after a failed turn answers with the history its request
   // carried: whether the CLI sent the failed turn's prompt again, or only
   // kept it where it was. Before the tool loop below: the CLI may send the
@@ -239,6 +259,13 @@ function reply(b) {
   // A tool call after every tool result: the turn runs into maxTurns.
   if (afterTool && lastToolInput(msgs)?.pattern === MAX_TURNS_GLOB) {
     return { blocks: [tool('Glob', { pattern: MAX_TURNS_GLOB })], stop: 'tool_use' };
+  }
+  // The task list tools, one after another, then how many of them failed.
+  const taskTool = afterTool ? TASK_TOOLS.findIndex((t) => t.name === lastToolName(msgs)) : -1;
+  if (taskTool !== -1) {
+    return taskTool + 1 < TASK_TOOLS.length
+      ? { blocks: [TASK_TOOLS[taskTool + 1]], stop: 'tool_use' }
+      : { blocks: [text(`ANSWER task tools, failed: ${toolErrors(msgs)}`)] };
   }
   if (afterTool) return { blocks: [text('ANSWER after-tool')] };
   switch (marker) {
@@ -256,6 +283,9 @@ function reply(b) {
         setTimeout(() => writeInput('0005-own.json', 'PROBE-OWN sent during the last API call', 'r-own'), 1000);
       }
       return { blocks: [text('ANSWER PROBE-SLOW')], delayMs: 3000 };
+    case 'PROBE-DURINGBG':
+      // Answered after the background task finished.
+      return { blocks: [text('ANSWER PROBE-DURINGBG')], delayMs: 4000 };
     case 'PROBE-CMDSLOW':
       // A bare slash command lands during the turn's last API call.
       if (!once.has('late-command')) {
@@ -263,27 +293,38 @@ function reply(b) {
         setTimeout(() => writeInput('0023-late.json', '/nonexistent-cmd PROBE-LATE', 'r-late-command'), 1000);
       }
       return { blocks: [text('ANSWER PROBE-CMDSLOW')], delayMs: 3000 };
-    case 'PROBE-TEAMSLOW':
-      // The member's message, due 2 s after the team was made, is queued
+    case 'PROBE-NOTESLOW':
+      // The agent's notification, due 2 s after its dispatch, is queued
       // during this slow last API call, and the command lands behind it.
-      if (behindTeam && !once.has(behindTeam[2])) {
-        once.add(behindTeam[2]);
-        const command = behindTeam;
+      if (behindNotification && !once.has(behindNotification[2])) {
+        once.add(behindNotification[2]);
+        const command = behindNotification;
         setTimeout(() => writeInput(...command), 4000);
       }
-      return { blocks: [text('ANSWER PROBE-TEAMSLOW')], delayMs: 8000 };
-    case 'PROBE-TEAM':
-      return { blocks: [tool('TeamCreate', { team_name: 'probe-team', description: 'probe' })], stop: 'tool_use' };
+      return { blocks: [text('ANSWER PROBE-NOTESLOW')], delayMs: 8000 };
+    case 'PROBE-QUICKAGENT':
+      return {
+        blocks: [tool('Task', {
+          description: 'quick agent', prompt: 'QUICK-WORK say done',
+          subagent_type: 'general-purpose', run_in_background: true,
+        })],
+        stop: 'tool_use',
+      };
     case 'PROBE-EMPTY':
       return { blocks: [text('')] };
     case 'PROBE-REFUSED':
       return { refused: true };
     case 'PROBE-NOTHING':
-      // No content at all: the CLI ends the turn in error before it yields a
-      // message, so it never acknowledges the prompt it consumed.
+      // No content at all: the CLI acknowledges the prompt and ends the turn
+      // with a textless success.
       return { blocks: [] };
     case 'PROBE-MAXTURNS':
       return { blocks: [tool('Glob', { pattern: MAX_TURNS_GLOB })], stop: 'tool_use' };
+    case 'PROBE-TASKTOOLS':
+      return { blocks: [TASK_TOOLS[0]], stop: 'tool_use' };
+    case 'PROBE-LONGBASH':
+    case 'PROBE-LONGBASHTWO':
+      return { blocks: [LONG_COMMAND], stop: 'tool_use' };
     case 'PROBE-BROKEN':
       return { blocks: [tool('Bash', { command: BROKEN_COMMAND, description: 'probe tool' })], stop: 'tool_use' };
     case 'PROBE-BG':
@@ -331,15 +372,13 @@ const close = () => fs.writeFileSync(path.join(IPC_INPUT_DIR, '_close'), '');
 /** The running container's runner process. */
 let runnerPid = null;
 
-/** The CLI the runner's SDK spawned: the runner's child running cli.js. */
+/** The CLI the runner's SDK spawned: the runner's child `claude`. */
 function cliPid() {
   for (const pid of fs.readdirSync('/proc').filter((d) => /^\d+$/.test(d))) {
     try {
       const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf-8');
       const ppid = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]);
-      const cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf-8');
-      // The CLI renames its process `claude`, over its arguments.
-      if (ppid === runnerPid && (stat.includes(' (claude) ') || cmdline.includes('cli.js'))) return Number(pid);
+      if (ppid === runnerPid && stat.includes(' (claude) ')) return Number(pid);
     } catch {
       // gone meanwhile
     }
@@ -355,23 +394,40 @@ const signalCli = (signal) => () => {
 };
 
 /**
- * A directory with a `node` that drops --replay-user-messages and runs the
- * real one. On PATH first, it is the node the SDK spawns the CLI with: the
- * CLI then acknowledges nothing, as one whose replay broke.
+ * The compiled runner, beside a node_modules where the SDK finds, as its
+ * platform package, a `claude` that drops --replay-user-messages and runs the
+ * real one: the CLI then acknowledges nothing, as one whose replay broke.
  */
-function nodeWithoutReplay() {
+function runnerWithoutReplay() {
   const dir = fs.mkdtempSync('/tmp/probe-noreplay-');
+  for (const f of fs.readdirSync(path.dirname(RUNNER))) {
+    if (f !== 'node_modules') fs.cpSync(path.join(path.dirname(RUNNER), f), path.join(dir, f), { recursive: true });
+  }
+  const scope = path.join(dir, 'node_modules', '@anthropic-ai');
+  fs.mkdirSync(scope, { recursive: true });
+  for (const f of fs.readdirSync(NODE_MODULES)) {
+    if (f !== '@anthropic-ai') fs.symlinkSync(path.join(NODE_MODULES, f), path.join(dir, 'node_modules', f));
+  }
+  for (const f of fs.readdirSync(path.join(NODE_MODULES, '@anthropic-ai'))) {
+    const from = path.join(NODE_MODULES, '@anthropic-ai', f);
+    // A copy of the SDK, which resolves its platform package beside itself.
+    if (`@anthropic-ai/${f}` === SDK) fs.cpSync(from, path.join(scope, f), { recursive: true });
+    else if (`@anthropic-ai/${f}` !== CLI_PACKAGE) fs.symlinkSync(from, path.join(scope, f));
+  }
+  const cli = path.join(scope, CLI_PACKAGE.split('/')[1]);
+  fs.mkdirSync(cli);
+  fs.copyFileSync(path.join(path.dirname(SDK_CLI), 'package.json'), path.join(cli, 'package.json'));
   fs.writeFileSync(
-    path.join(dir, 'node'),
+    path.join(cli, 'claude'),
     '#!/bin/sh\n' +
       'for arg do\n' +
       '  shift\n' +
       '  [ "$arg" = --replay-user-messages ] || set -- "$@" "$arg"\n' +
       'done\n' +
-      `exec ${process.execPath} "$@"\n`,
+      `exec ${SDK_CLI} "$@"\n`,
     { mode: 0o755 },
   );
-  return dir;
+  return path.join(dir, path.basename(RUNNER));
 }
 
 // Two containers, as in production: the first starts the group's session and
@@ -404,9 +460,10 @@ const CONTAINERS = [
       'turn running when a follow-up came',
       'follow-up as its own turn',
       'textless',
-      'error before any message',
+      'no content in the first response',
       'background dispatch',
-      'nudge-only',
+      'follow-up while a background task runs',
+      'task notification',
     ],
     after: {
       1: () => writeInput('0002-tool.json', 'PROBE-TOOL run a tool', 'r-tool'),
@@ -414,8 +471,9 @@ const CONTAINERS = [
       4: () => writeInput('0006-empty.json', 'PROBE-EMPTY answer with no text', 'r-empty'),
       5: () => writeInput('0007-nothing.json', 'PROBE-NOTHING answer with no content', 'r-nothing'),
       6: () => writeInput('0008-bg.json', 'PROBE-BG dispatch a background task', 'r-bg'),
-      // 7: nothing; the runner nudges on its own.
-      8: close,
+      7: () => writeInput('0009-during-bg.json', 'PROBE-DURINGBG sent while a background task runs', 'r-during-bg'),
+      // 8, 9: the follow-up's turn, then the CLI's own for the notification.
+      9: close,
     },
   },
   {
@@ -440,54 +498,42 @@ const CONTAINERS = [
       6: close,
     },
   },
-  {
-    // The team it makes stays in the CLI's home, so this is the last
-    // container there.
-    resume: true,
-    prompt: 'PROBE-TEAM make a team',
-    promptRef: 'r-team',
-    cases: ['team created', 'agent-team message', 'follow-up after the team message'],
-    after: {
-      2: () => writeInput('0030-after.json', 'PROBE-AFTERTEAM a plain follow-up', 'r-after-team'),
-      3: close,
-    },
-  },
-  // A member's message reaches the lead while a host turn runs, and a bare
-  // command lands behind it: the CLI runs the team message first, then the
-  // command. Each in a home of its own, for a team of its own.
+  // A background agent finishes while a host turn runs, and a bare command
+  // lands behind its notification: the CLI runs the notification's turn
+  // first, then the command.
   {
     freshHome: true,
-    prompt: 'PROBE-TEAM make a team',
-    promptRef: 'r-team-2',
-    behindTeam: ['0041-unknown.json', '/nonexistent-cmd PROBE-BEHINDTEAM', 'r-unknown-behind-team'],
+    prompt: 'PROBE-QUICKAGENT dispatch a background agent',
+    promptRef: 'r-agent-2',
+    behindNotification: ['0041-unknown.json', '/nonexistent-cmd PROBE-BEHINDNOTE', 'r-unknown-behind-note'],
     cases: [
-      'team created, before an unknown command',
-      'turn running when a team message and an unknown command came',
-      'team message ahead of an unknown command',
-      'unknown command behind a team message',
+      'background agent dispatched, before an unknown command',
+      'turn running when a notification and an unknown command came',
+      'notification turn ahead of an unknown command',
+      'unknown command behind a notification turn',
       'follow-up after the unknown command',
     ],
     after: {
-      1: () => writeInput('0040-slow.json', 'PROBE-TEAMSLOW a slow last API call', 'r-team-slow-2'),
-      // 2, 3: the team message, then the command, run as turns of their own.
+      1: () => writeInput('0040-slow.json', 'PROBE-NOTESLOW a slow last API call', 'r-note-slow-2'),
+      // 2, 3: the notification, then the command, run as turns of their own.
       4: () => writeInput('0042-after.json', 'PROBE-AFTERBEHIND a plain follow-up', 'r-after-unknown'),
       5: close,
     },
   },
   {
     freshHome: true,
-    prompt: 'PROBE-TEAM make a team',
-    promptRef: 'r-team-3',
-    behindTeam: ['0051-skill.json', '/probe-skill PROBE-SKILLARG', 'r-skill-behind-team'],
+    prompt: 'PROBE-QUICKAGENT dispatch a background agent',
+    promptRef: 'r-agent-3',
+    behindNotification: ['0051-skill.json', '/probe-skill PROBE-SKILLARG', 'r-skill-behind-note'],
     cases: [
-      'team created, before a skill',
-      'turn running when a team message and a skill came',
-      'team message ahead of a skill',
-      'skill behind a team message',
+      'background agent dispatched, before a skill',
+      'turn running when a notification and a skill came',
+      'notification turn ahead of a skill',
+      'skill behind a notification turn',
       'follow-up after the skill',
     ],
     after: {
-      1: () => writeInput('0050-slow.json', 'PROBE-TEAMSLOW a slow last API call', 'r-team-slow-3'),
+      1: () => writeInput('0050-slow.json', 'PROBE-NOTESLOW a slow last API call', 'r-note-slow-3'),
       4: () => writeInput('0052-after.json', 'PROBE-AFTERBEHIND a plain follow-up', 'r-after-skill'),
       5: close,
     },
@@ -523,6 +569,30 @@ const CONTAINERS = [
       3: close,
     },
   },
+  // A turn that runs the CLI's task list tools, then two turns that each run
+  // a long shell call, the second sent after the first answered.
+  {
+    freshHome: true,
+    prompt: 'PROBE-TASKTOOLS use the task list tools',
+    promptRef: 'r-task-tools',
+    cases: ['task list tools', 'long foreground shell call', 'second long foreground shell call'],
+    after: {
+      1: () => writeInput('0067-long.json', 'PROBE-LONGBASH run a long command', 'r-long-bash'),
+      2: () => writeInput('0068-long.json', 'PROBE-LONGBASHTWO run a long command', 'r-long-bash-2'),
+      3: close,
+    },
+  },
+  // A scheduled run whose turn dispatches a background agent, its input
+  // closed while the agent runs: the CLI runs the turn the agent's
+  // notification starts, then exits.
+  {
+    freshHome: true,
+    scheduled: true,
+    prompt: 'PROBE-BG dispatch a background task',
+    promptRef: 'r-bg-close',
+    cases: ['background dispatch, then its input closes', 'task notification after its input closed'],
+    after: { 1: close },
+  },
   // A usage-limit refusal of a follow-up, after an answer in the same
   // session. The host keeps that session (it stores no session from the
   // refused output), and after the reset a new container resumes it, at its
@@ -549,6 +619,16 @@ const CONTAINERS = [
     prompt: 'PROBE-RESENT the refused message, sent again after the reset',
     promptRef: 'r-resent',
     cases: ['resumed after a refusal'],
+    after: { 1: close },
+  },
+  // Replay broken, and the turn runs a long shell call: its foreground task's
+  // notification does not stop the guard from tripping.
+  {
+    freshHome: true,
+    noReplay: true,
+    prompt: 'PROBE-LONGBASH run a long command',
+    promptRef: 'r-off-long-bash',
+    cases: ['long foreground shell call with replay broken'],
     after: { 1: close },
   },
   // Replay broken: the guard trips on the first result, a textless one. Then
@@ -596,6 +676,8 @@ const home = seededHome();
 let lastHome = home;
 const outputs = [];
 const notes = [];
+/** The tools the CLI offered, as the runner logged them at each query's first turn. */
+const offeredTools = new Set();
 const cliEnv = {
   ...process.env,
   HOME: home,
@@ -611,7 +693,7 @@ function runContainer(spec, sessionId) {
   return new Promise((resolve, reject) => {
     for (const f of fs.readdirSync(IPC_INPUT_DIR)) fs.rmSync(path.join(IPC_INPUT_DIR, f), { force: true });
     if (spec.leftover) writeInput(...spec.leftover);
-    behindTeam = spec.behindTeam ?? null;
+    behindNotification = spec.behindNotification ?? null;
     const mine = [];
     // The SDK results' subtypes, in order, read off the runner's log.
     const subtypes = [];
@@ -620,8 +702,10 @@ function runContainer(spec, sessionId) {
     const homeDir = spec.freshHome ? seededHome() : spec.sameHome ? lastHome : home;
     lastHome = homeDir;
     const env = { ...cliEnv, HOME: homeDir };
-    if (spec.noReplay) env.PATH = `${nodeWithoutReplay()}:${env.PATH}`;
-    const runner = spawn(process.execPath, [RUNNER], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    const runner = spawn(process.execPath, [spec.noReplay ? runnerWithoutReplay() : RUNNER], {
+      env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
     runnerPid = runner.pid;
     runner.stdin.end(JSON.stringify({
       prompt: spec.prompt,
@@ -654,6 +738,7 @@ function runContainer(spec, sessionId) {
           result: output.result,
           turn: output.turn ?? null,
           ...(output.attribution ? { attribution: output.attribution } : {}),
+          ...(output.isError ? { isError: output.isError } : {}),
         });
         log('OUTPUT', JSON.stringify(mine[n - 1]));
         if (spec.after[n]) setTimeout(spec.after[n], 500);
@@ -672,6 +757,8 @@ function runContainer(spec, sessionId) {
         if (/Input no result answered|Turn attribution off/.test(line)) {
           notes.push(line.replace(/^\[agent-runner\] /, ''));
         }
+        const tools = line.match(/Tools offered: (.*)$/);
+        if (tools) offeredTools.add(JSON.stringify(JSON.parse(tools[1]).sort()));
       }
     });
     runner.on('exit', (code) => {
@@ -740,7 +827,7 @@ async function reusedUuidCase() {
     prompt: stream,
     options: {
       cwd: fs.mkdtempSync('/tmp/probe-reused-'),
-      // A home of its own: the team the runner's cases made stays out of it.
+      // A home of its own, apart from the runner's cases.
       env: { ...cliEnv, HOME: fs.mkdtempSync('/tmp/probe-reused-home-'), ANTHROPIC_API_KEY: 'offline-probe-key' },
       extraArgs: { 'replay-user-messages': null },
       permissionMode: 'bypassPermissions',
@@ -767,15 +854,18 @@ async function reusedUuidCase() {
 
 /**
  * The prompt the CLI injects when its input closes while teammates are up,
- * read at its injection site in the bundle: the constant passed there.
+ * read at its injection site in the CLI's code: the constant the module that
+ * queues it as a harness prompt declares.
  */
 function cliShutdownPrompt() {
-  const bundle = fs.readFileSync(SDK_CLI, 'utf-8');
-  const site = bundle.match(/injecting shutdown prompt"\),[\w$]+\(\{mode:"prompt",value:([\w$]+)/);
-  if (!site) return null;
-  const name = site[1].replace(/\$/g, '\\$');
-  const literal = bundle.match(new RegExp(`(?:^|[^\\w$])${name}=\`([^\`]*)\``));
-  return literal?.[1] ?? null;
+  for (const code of cliModules(SDK_CLI).values()) {
+    for (const site of code.matchAll(/rowSource:"harness",mode:"prompt",agentId:[\w$]+\(\),value:([\w$]+)/g)) {
+      const name = site[1].replace(/\$/g, '\\$');
+      const literal = code.match(new RegExp(`(?:^|[^\\w$])${name}=\`([^\`]*)\``));
+      if (literal) return literal[1];
+    }
+  }
+  return null;
 }
 
 server.listen(PORT, '127.0.0.1', async () => {
@@ -797,7 +887,16 @@ server.listen(PORT, '127.0.0.1', async () => {
   const sdkVersion = JSON.parse(fs.readFileSync(SDK_PACKAGE, 'utf-8')).version;
   // The runner source this compiled (mounted at /app/src) and this probe.
   const hash = sourceHash({ src: '/app/src', probe: path.dirname(new URL(import.meta.url).pathname) });
-  const fixture = { sdkVersion, sourceHash: hash, outputs, runnerNotes: notes, reusedUuid, cliShutdownPrompt: cliShutdownPrompt() };
+  const fixture = {
+    sdkVersion,
+    sourceHash: hash,
+    // One list per distinct set offered: one, unless a query was offered other tools.
+    offeredTools: [...offeredTools].map((t) => JSON.parse(t)),
+    outputs,
+    runnerNotes: notes,
+    reusedUuid,
+    cliShutdownPrompt: cliShutdownPrompt(),
+  };
   process.stdout.write(JSON.stringify(fixture, null, 2) + '\n');
   server.close();
   process.exit(0);

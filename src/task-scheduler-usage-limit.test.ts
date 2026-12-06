@@ -20,19 +20,26 @@ import { ScheduledTask } from './types.js';
 import { recordUsageLimit, usageLimitHeldUntil } from './usage-limit.js';
 
 const LIMIT = "You've hit your limit · resets Oct 14, 10am (Asia/Seoul)";
+/** The CLI's refusal, which the runner flags `isError` like any error. */
+const REFUSAL = { error: LIMIT };
 const NOW = Date.parse('2026-10-13T12:00:00.000Z'); // 21:00 in Seoul
 const RESET = Date.parse('2026-10-14T01:00:00.000Z');
 const CHAT = 'main@g.us';
 
 /** The run's turns end with these results, in order. */
-function agentAnswers(...texts: string[]): void {
+/** A result text, or one the runner flags as an error. */
+type Answer = string | { error: string };
+
+function agentAnswers(...answers: Answer[]): void {
   vi.mocked(runContainerAgent).mockImplementation(
     async (_group, _input, _onProcess, onOutput) => {
-      for (const text of texts) {
+      for (const answer of answers) {
         const output: ContainerOutput = {
           status: 'success',
-          result: text,
           newSessionId: 'session-1',
+          ...(typeof answer === 'string'
+            ? { result: answer }
+            : { result: answer.error, isError: true }),
         };
         await onOutput?.(output);
       }
@@ -111,7 +118,7 @@ describe('a scheduled run that hits the usage limit', () => {
 
   it('does not send the limit text, and runs again after the reset', async () => {
     addDueTask('nightly', 'cron', '30 23 * * *');
-    agentAnswers(LIMIT);
+    agentAnswers(REFUSAL);
     const sendMessage = vi.fn(async () => {});
 
     await runDueTasks(sendMessage);
@@ -127,7 +134,7 @@ describe('a scheduled run that hits the usage limit', () => {
 
   it('reports the window its refusal set, so held messages follow it', async () => {
     addDueTask('nightly', 'cron', '30 23 * * *');
-    agentAnswers(LIMIT);
+    agentAnswers(REFUSAL);
     const changed = vi.fn();
 
     await runDueTasks(
@@ -140,7 +147,7 @@ describe('a scheduled run that hits the usage limit', () => {
 
   it('keeps a once task active and defers it the same way', async () => {
     addDueTask('one-off', 'once', '2026-10-13T11:59:00.000Z');
-    agentAnswers(LIMIT);
+    agentAnswers(REFUSAL);
 
     await runDueTasks(vi.fn(async () => {}));
 
@@ -152,7 +159,7 @@ describe('a scheduled run that hits the usage limit', () => {
   it('tells the user once, and starts no other run into the window', async () => {
     addDueTask('first', 'cron', '30 23 * * *');
     addDueTask('second', 'interval', String(60 * 60_000));
-    agentAnswers(LIMIT);
+    agentAnswers(REFUSAL);
     const sendMessage = vi.fn(async () => {});
 
     await runDueTasks(sendMessage);
@@ -199,10 +206,10 @@ describe('a scheduled run that hits the usage limit', () => {
   });
 
   it('does not re-run a run that sent its result before a later turn was refused', async () => {
-    // A background-task nudge, say: the run answered, then its next turn hit
+    // A task notification's turn, say: the run answered, then its next turn hit
     // the limit. Running it again after the reset would send the answer twice.
     addDueTask('nightly', 'cron', '30 23 * * *');
-    agentAnswers('Batch done: 3 papers uploaded.', LIMIT);
+    agentAnswers('Batch done: 3 papers uploaded.', REFUSAL);
     const sendMessage = vi.fn(async () => {});
 
     await runDueTasks(sendMessage);
@@ -221,7 +228,7 @@ describe('a scheduled run that hits the usage limit', () => {
   it('does not re-run a run answered on a turn after the refusal', async () => {
     // Extra usage, say: the refusal came first and a later turn got through.
     addDueTask('one-off', 'once', '2026-10-13T11:59:00.000Z');
-    agentAnswers(LIMIT, 'Batch done: 3 papers uploaded.');
+    agentAnswers(REFUSAL, 'Batch done: 3 papers uploaded.');
 
     await runDueTasks(vi.fn(async () => {}));
 
@@ -232,10 +239,9 @@ describe('a scheduled run that hits the usage limit', () => {
   });
 
   it('defers a run whose only other result was an API error', async () => {
-    // The runner forwards an is_error result as a success, so its text is
-    // the error, and nothing ran.
+    // A success flagged is_error: its text is the error, and nothing ran.
     addDueTask('nightly', 'cron', '30 23 * * *');
-    agentAnswers('API Error: 500 {"type":"error"}', LIMIT);
+    agentAnswers({ error: 'API Error: 500 {"type":"error"}' }, REFUSAL);
 
     await runDueTasks(vi.fn(async () => {}));
 
@@ -244,7 +250,7 @@ describe('a scheduled run that hits the usage limit', () => {
 
   it('returns to its own schedule once a run gets through', async () => {
     addDueTask('nightly', 'cron', '30 23 * * *');
-    agentAnswers(LIMIT);
+    agentAnswers(REFUSAL);
     await runDueTasks(vi.fn(async () => {}));
     const deferredTo = Date.parse(getTaskById('nightly')!.next_run!);
 
@@ -260,6 +266,50 @@ describe('a scheduled run that hits the usage limit', () => {
     const task = getTaskById('nightly');
     expect(deferredPastReset(task)).toBe(false);
     expect(Date.parse(task!.next_run!)).toBeGreaterThan(deferredTo);
+  });
+});
+
+describe('a scheduled run whose result is not a refusal', () => {
+  beforeEach(() => {
+    _initTestDatabase();
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    vi.mocked(runContainerAgent).mockReset();
+  });
+
+  afterEach(() => {
+    _resetSchedulerLoopForTests();
+    vi.useRealTimers();
+  });
+
+  it('sends an error result and keeps its schedule: nothing goes back', async () => {
+    addDueTask('nightly', 'cron', '30 23 * * *');
+    agentAnswers({ error: 'API Error: Connection error.' });
+    const sendMessage = vi.fn(async () => {});
+
+    await runDueTasks(sendMessage);
+
+    expect(sendMessage).toHaveBeenCalledWith(
+      CHAT,
+      'API Error: Connection error.',
+    );
+    expect(usageLimitHeldUntil()).toBeNull();
+    const task = getTaskById('nightly');
+    expect(deferredPastReset(task)).toBe(false);
+    expect(Date.parse(task!.next_run!)).toBeGreaterThan(NOW);
+  });
+
+  it('takes an unflagged answer worded like a refusal as an answer', async () => {
+    const text = "You've hit your daily paper limit of 5.";
+    addDueTask('nightly', 'cron', '30 23 * * *');
+    agentAnswers(text);
+    const sendMessage = vi.fn(async () => {});
+
+    await runDueTasks(sendMessage);
+
+    expect(sendMessage).toHaveBeenCalledWith(CHAT, text);
+    expect(usageLimitHeldUntil()).toBeNull();
+    expect(deferredPastReset(getTaskById('nightly'))).toBe(false);
   });
 });
 
@@ -336,6 +386,7 @@ describe('a scheduled run while a usage-limit window is open', () => {
           status: 'success',
           result: 'API Error: Rate limit reached',
           newSessionId: 'session-1',
+          isError: true,
         });
         return { status: 'success', result: null, newSessionId: 'session-1' };
       },

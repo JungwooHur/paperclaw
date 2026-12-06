@@ -8,7 +8,7 @@
  * for a push the CLI merges into a running turn. So the acknowledgements since
  * the previous result belong to the next result.
  *
- * Two kinds of turn break that rule:
+ * Three kinds of turn break that rule:
  * - A slash command that starts a turn is never acknowledged under its own
  *   uuid. A skill is replayed expanded, and a local command's output is
  *   replayed, each under a uuid the CLI makes; an unknown command replays
@@ -19,6 +19,12 @@
  *   waits behind such a message, the team turn's start is first counted as
  *   the command's; what the turn replayed (a team prompt, never a command's
  *   expansion or output) shows it was not, and the command waits for the next.
+ * - A turn the CLI starts for a background task's notification (a
+ *   background agent, which a team member is too, or shell call finished:
+ *   `system/task_notification`) replays nothing. It answers no input, and a
+ *   push queued behind it waits for its own turn. A foreground task (a shell
+ *   call that runs past a few seconds) is reported the same way, inside the
+ *   turn that waits on it, and starts no turn.
  *
  * Pure bookkeeping, no I/O: the runner owns the stream and the output, and
  * this module is tested on its own (container/agent-runner/test/).
@@ -35,8 +41,8 @@ export interface Turn {
    */
   inputs: string[];
   /**
-   * The turn took something the host never sent: the runner's background-task
-   * nudge, or a message the CLI queued itself (an agent-team message).
+   * The turn took something the host never sent: a message the CLI queued
+   * itself (a task notification, an agent-team message).
    */
   internal?: true;
 }
@@ -53,7 +59,6 @@ export interface AttributionOff {
 /** A push no result was attributed to when its query ended. */
 export interface UnsettledPush {
   inputs: string[];
-  nudge: boolean;
   /** The CLI took it into a turn, but that turn produced no result. */
   acked: boolean;
   /** Its turn's result was a failure, which answers nothing. */
@@ -129,7 +134,6 @@ export function ipcInputId(file: string, data: { ref?: unknown }): string {
 
 interface Push {
   inputs: string[];
-  nudge: boolean;
   command: boolean;
   /** A turn start was counted against it: it is that turn's prompt. */
   taken: boolean;
@@ -150,6 +154,13 @@ export class TurnAttribution {
    */
   private foreignTeam = false;
   private foreignOther = false;
+  /** Ids of the query's running background tasks. */
+  private readonly backgroundTasks = new Set<string>();
+  /**
+   * Background task notifications reported that no turn has been told apart
+   * for yet.
+   */
+  private notifications = 0;
   private off = false;
   /**
    * Inputs the query's failed turns took. The CLI does not send them to the
@@ -170,13 +181,12 @@ export class TurnAttribution {
    * seen without running it, so a reused one would be a false
    * acknowledgement: the next result would claim an input the model never saw.
    */
-  push(text: string, inputs: string[], nudge = false): UUID {
+  push(text: string, inputs: string[]): UUID {
     const uuid = this.newUuid();
     if (!this.off) {
       this.own.add(uuid);
       this.pushes.set(uuid, {
         inputs: [...inputs],
-        nudge,
         command: isSlashCommand(text),
         taken: false,
       });
@@ -214,11 +224,29 @@ export class TurnAttribution {
   }
 
   /**
+   * A task started (`system/task_started`) or moved (`system/task_updated`):
+   * whether it runs in the background now, as its `is_backgrounded` says.
+   */
+  taskBackgrounded(id: string, backgrounded: boolean): void {
+    if (backgrounded) this.backgroundTasks.add(id);
+    else this.backgroundTasks.delete(id);
+  }
+
+  /**
+   * A task finished (`system/task_notification`). Counted only for a
+   * background task of this query.
+   */
+  taskNotified(id: string): void {
+    if (this.backgroundTasks.delete(id)) this.notifications++;
+  }
+
+  /**
    * The turn behind a result, or undefined once replay proved missing. A turn
-   * always replays something, unless it is a rejected slash command: a success
-   * result after no replay at all means replay is not working here, and every
-   * later turn would claim to answer nothing. Attribution stops for the rest of
-   * this container rather than report that.
+   * always replays something, unless it is a rejected slash command or a
+   * background task notification's: a success result after no replay at all,
+   * with no notification it can be, means replay is not working here, and
+   * every later turn would claim to answer nothing. Attribution stops for the
+   * rest of this container rather than report that.
    */
   result(subtype: string): Turn | undefined {
     const { acked, prompt, foreignTeam, foreignOther } = this;
@@ -228,6 +256,12 @@ export class TurnAttribution {
     this.foreignOther = false;
     if (this.off) return undefined;
     const foreign = foreignTeam || foreignOther;
+
+    if (acked.length === 0 && !foreign && this.notifications > 0) {
+      this.notifications--;
+      if (prompt) this.pushes.get(prompt)!.taken = false;
+      return { inputs: [], internal: true };
+    }
 
     let promptPush = prompt ? this.pushes.get(prompt) : undefined;
     // A turn the CLI started for its own message while this push was queued:
@@ -263,17 +297,13 @@ export class TurnAttribution {
     }
 
     const turn: Turn = { inputs: [] };
-    let hostInput = false;
     for (const uuid of command ? [command, ...acked] : acked) {
-      const push = this.pushes.get(uuid)!;
+      turn.inputs.push(...this.pushes.get(uuid)!.inputs);
       this.pushes.delete(uuid);
-      turn.inputs.push(...push.inputs);
-      if (push.nudge) turn.internal = true;
-      else hostInput = true;
     }
     // Replays no host input explains: a message the CLI queued itself. A
     // command's own replay is one, under the CLI's uuid, and it is explained.
-    if (foreign && !hostInput) turn.internal = true;
+    if (foreign && turn.inputs.length === 0) turn.internal = true;
     // A failed turn (error_during_execution, error_max_turns) answered
     // nothing, though it took its inputs. They stay unanswered: no later
     // turn, a slash command that makes no API call least of all, answers
@@ -300,13 +330,11 @@ export class TurnAttribution {
   endQuery(): UnsettledPush[] {
     const unsettled: UnsettledPush[] = [...this.pushes].map(([uuid, push]) => ({
       inputs: push.inputs,
-      nudge: push.nudge,
       acked: this.acked.includes(uuid),
     }));
     if (this.failedInputs.length > 0) {
       unsettled.push({
         inputs: this.failedInputs,
-        nudge: false,
         acked: true,
         failed: true,
       });
@@ -318,6 +346,8 @@ export class TurnAttribution {
     this.prompt = undefined;
     this.foreignTeam = false;
     this.foreignOther = false;
+    this.backgroundTasks.clear();
+    this.notifications = 0;
     return unsettled;
   }
 }

@@ -205,7 +205,10 @@ async function runTask(
         deps.onProcess(task.chat_jid, proc, containerName, task.group_folder),
       async (streamedOutput: ContainerOutput) => {
         if (streamedOutput.result) {
-          const limit = recordUsageLimit(streamedOutput.result);
+          const isError = streamedOutput.isError === true;
+          const limit = isError
+            ? recordUsageLimit(streamedOutput.result)
+            : null;
           if (limit) {
             // Not an answer: the work did not run. Hold it until the reset.
             limitResetsAt = limit.resetsAt;
@@ -216,12 +219,13 @@ async function runTask(
               await deps.sendMessage(task.chat_jid, limit.notice);
           } else {
             result = streamedOutput.result;
-            if (isAgentAnswer(streamedOutput.result)) answered = true;
+            if (isAgentAnswer(streamedOutput.result, isError)) answered = true;
             // A request got through: an open window is over.
-            if (closeUsageLimitOnAnswer(streamedOutput.result)) {
+            if (closeUsageLimitOnAnswer(streamedOutput.result, isError)) {
               deps.onUsageLimitChanged();
             }
-            // Forward result to user (sendMessage handles formatting)
+            // Forward result to user (sendMessage handles formatting), an
+            // error's text included.
             await deps.sendMessage(task.chat_jid, streamedOutput.result);
           }
           scheduleClose();

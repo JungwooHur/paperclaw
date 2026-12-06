@@ -1018,7 +1018,7 @@ If the script exits non-zero, **read its stderr** — usually the page ID is wro
 
 #### The Two Roles
 
-- **Main agent (you, when this CLAUDE.md is loaded at top level):** orchestrator. Owns `papers_queue.json`. Dispatches subagents. Receives `task_notification` system messages. Talks to the user.
+- **Main agent (you, when this CLAUDE.md is loaded at top level):** orchestrator. Owns `papers_queue.json`. Dispatches subagents. Receives each subagent's `<task-notification>`. Talks to the user.
 - **Subagent (spawned via `Task`):** processes exactly ONE paper end-to-end (NotebookLM translation → figure extraction → Notion page → Q&A callouts). Returns a final summary. Never calls `send_message` or `schedule_task`. Never writes `papers_queue.json`.
 
 #### Concurrency Limits
@@ -1043,7 +1043,7 @@ Status: `pending` → `in_progress` (with `task_id`) → `done` (with `notion_pa
 
 #### Main Agent Loop
 
-Run this loop on every user message that involves a paper, AND every time a `task_notification` arrives:
+Run this loop on every user message that involves a paper, AND every time a `<task-notification>` arrives:
 
 1. **Read** `papers_queue.json` (create empty `{"papers": [], ...}` if missing).
 
@@ -1067,14 +1067,14 @@ Run this loop on every user message that involves a paper, AND every time a `tas
        run_in_background: true
      )
      ```
-   - The tool returns `{status: "async_launched", task_id: "...", outputFile: "..."}`. Store `task_id` on the queue entry, write queue. Increment `session_processed`.
+   - The tool result names the subagent's id (`agentId: ...`), the `<task-id>` its notification will carry. Store it as `task_id` on the queue entry, write queue. Increment `session_processed`. Never read or tail its `output_file`: it is the subagent's full transcript.
    - **Do NOT do the translation yourself.** No `notebooklm ask`, no `extract_figures.py`, no Notion `curl`/`python` for paper work. Those are the subagent's job. If you find yourself reaching for those tools after a paper request, you are wrong.
 
-5. **Wait, but actively probe.** Sit, but BEFORE responding to ANY user query about progress — including a simple "어떻게 돼가?" — call `TaskOutput(task_id)` for every `in_progress` entry in the queue. Do NOT answer "still in progress" without re-checking. The agent loop will also wake on:
-   - **`task_notification` system message** (subagent finished): use `TaskOutput(task_id)` to read the result. Parse the LAST line of the output as JSON for `status`, `notion_page_id`, `note`, or `error`. Update the matching queue entry. Go to step 4 to dispatch the next pending if any; if queue is fully drained, go to step 6.
-   - **New user message**: if it's a paper request, restart the loop at step 1. If it's a progress query ("어떻게 됐어?", "끝났어?"), FIRST call `TaskOutput` for every `in_progress` task_id, update queue, THEN report. Never report "still in progress" without a fresh `TaskOutput` call confirming so. If `TaskOutput` returns a final JSON result, the task is done — treat it as a notification and process accordingly.
+5. **Wait for notifications.** When a subagent finishes, the CLI starts a turn of yours with a `<task-notification>` (or adds it to the turn running then), carrying its `<task-id>`, `<status>` and `<result>`, the subagent's final message. There is no tool to poll a subagent with, and you need none:
+   - **`<task-notification>`**: parse the LAST line of its `<result>` as JSON for `status`, `notion_page_id`, `note`, or `error`, and update the queue entry whose `task_id` is its `<task-id>` before anything else. Go to step 4 to dispatch the next pending if any; if queue is fully drained, go to step 6.
+   - **New user message**: if it's a paper request, restart the loop at step 1. If it's a progress query ("어떻게 됐어?", "끝났어?"), report from the queue: an entry is `done` or `failed` only once its notification was recorded, and an `in_progress` one is still running.
 
-> **⚠️ Past-incident note:** In a previous session, 3 subagents completed their work (created Notion pages, returned `{"status":"done"}`) but the main agent never called `TaskOutput`, kept saying "still in progress" for 28+ hours, and the user noticed only because they checked Notion themselves. The fix above (probe-before-reply) prevents this. Always probe.
+> **⚠️ Past-incident note:** In a previous session, 3 subagents completed their work (created Notion pages, returned `{"status":"done"}`) but the main agent never recorded their results, kept saying "still in progress" for 28+ hours, and the user noticed only because they checked Notion themselves. Record every notification in the queue in the turn it arrives.
 
 6. **Final report.** When queue has no `pending` AND no `in_progress` entries (all done/failed):
    - Send ONE `send_message`:
@@ -1174,13 +1174,9 @@ OR
 
 When a scheduled task fires and finds `papers_queue.json` with `pending` entries, enter the Main Agent Loop at step 3 (do not re-ingest; the queue is already built).
 
-> **🚨 In a SCHEDULED run, never end your turn while subagents are in flight — poll them to completion.**
+> **In a SCHEDULED run, end your turn after dispatching: each subagent's notification starts your next turn.**
 >
-> The dispatch-then-wait loop (step 5) only works in INTERACTIVE mode, where an incoming WhatsApp message re-invokes you. A scheduled task is a **one-shot container**: `task-scheduler.ts` closes its stdin, so you get exactly ONE turn, and **when your turn ends the container exits and every background subagent dies with it.**
->
-> Real incident: a scheduled resume dispatched 3 subagents, said "now I'll wait for `task_notification`", and ended its turn 147 s in. The container exited, the 3 subagents were killed mid-translation (one paper had 100 blocks uploaded and was never marked done, two never reached Notion), and the batch sat frozen — 3 stuck `in_progress`, 10 never dispatched — for **two days**. Nothing was wrong with the queue or the papers; the runtime simply killed the waiter.
->
-> So in a scheduled run: after dispatching, **actively poll `TaskOutput(task_id)`** for each in-flight task instead of returning. As each finishes, record it, dispatch the next `pending`, and keep polling. Only end your turn once `pending == 0 && in_progress == 0` (or you must stop early — in which case leave the queue in a correct `pending` state and say how many remain). A batch left correctly `pending` is safe: `sweep_batch_queue.py` (on the 5-min healer) detects a stranded queue — untouched for ≥20 min with no agent container alive — reconciles dead `in_progress` back to `pending`, and schedules a fresh resume. That is the backstop, not the plan.
+> A scheduled task's container takes no messages, and `task-scheduler.ts` closes its input shortly after your turn ends. The CLI still waits for every background subagent before it exits, and runs a turn for each one's `<task-notification>` (step 5): record its result, dispatch the next `pending`, and end that turn too. The container exits once no subagent is running. Do not hold a turn open to wait. `task-scheduler.ts` forwards every turn's text to the group, less any `<internal>` block: keep the whole text of the turn that dispatches the subagents, and of each notification turn, inside `<internal>` until the last subagent you dispatched has reported, then send one report (step 6), with that turn's own text inside `<internal>` too. Send the final report only once `pending == 0 && in_progress == 0` (or, when you must stop early, leave the queue in a correct `pending` state and say how many remain). A batch left correctly `pending` is safe: `sweep_batch_queue.py` (on the 5-min healer) detects a stranded queue — untouched for ≥20 min with no agent container alive — reconciles dead `in_progress` back to `pending`, and schedules a fresh resume. That is the backstop, not the plan.
 
 #### Why No "Single Paper Exception"
 

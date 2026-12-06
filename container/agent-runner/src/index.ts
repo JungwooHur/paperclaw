@@ -57,6 +57,8 @@ interface ContainerOutput {
   turn?: Turn;
   /** On every output once the guard switched attribution off. */
   attribution?: AttributionOff['attribution'];
+  /** On an SDK result flagged is_error: its text is an error, not an answer. */
+  isError?: true;
 }
 
 interface SessionEntry {
@@ -84,29 +86,34 @@ interface IpcInput {
   text: string;
 }
 
+/**
+ * The CLI's built-in tools the agent is offered (container/README.md,
+ * "Tools"), besides the MCP tools; the probe fixture pins the set.
+ */
+const OFFERED_TOOLS = [
+  'Bash',
+  'Edit',
+  'Glob',
+  'Grep',
+  'NotebookEdit',
+  'Read',
+  'SendMessage',
+  'Skill',
+  'Task',
+  'TaskCreate',
+  'TaskGet',
+  'TaskList',
+  'TaskStop',
+  'TaskUpdate',
+  'ToolSearch',
+  'WebFetch',
+  'WebSearch',
+  'Write',
+];
+
 const IPC_INPUT_DIR = '/workspace/ipc/input';
 const IPC_INPUT_CLOSE_SENTINEL = path.join(IPC_INPUT_DIR, '_close');
 const IPC_POLL_MS = 500;
-
-// Background-task nudge. The SDK buffers `task_notification` events for
-// background Tasks (run_in_background) and does not surface them while the
-// main agent is parked between turns waiting on streaming input. If nothing
-// re-triggers a turn, a completed subagent is never reported and the agent
-// sits idle until the host idle-timeout reaps the container. To recover, once
-// the agent has been parked with outstanding background work for NUDGE_IDLE_MS
-// we inject a synthetic reminder — that starts a fresh turn, which flushes the
-// buffered notification(s) and lets the agent send its completion report.
-const NUDGE_IDLE_MS = 60_000;
-const MAX_NUDGES = 20; // safety cap (~20 min) so a never-arriving notification can't nudge forever
-const BG_NUDGE_TEXT =
-  '<system-reminder>One or more background tasks you dispatched with ' +
-  'run_in_background may have finished while you were idle. For each ' +
-  'in_progress entry in papers_queue.json, call TaskOutput(task_id) now. If a ' +
-  'task returned a final result, update the queue and send the user the ' +
-  'completion report per the CLAUDE.md "Main Agent Loop" final-report step. If ' +
-  'tasks are still running, do NOT message the user — acknowledge internally ' +
-  'and keep waiting. Never re-dispatch or re-process a paper already marked ' +
-  'done.</system-reminder>';
 
 /**
  * Push-based async iterable for streaming user messages to the SDK.
@@ -403,17 +410,6 @@ async function runQuery(
   let ipcPolling = true;
   let closedDuringQuery = false;
 
-  // Background-task nudge state (see NUDGE_IDLE_MS above).
-  // pendingBgTasks: net count of dispatched-but-not-yet-reported background
-  //   Tasks, derived from the message stream (Task tool_use minus
-  //   task_notification).
-  // parked: true after a `result` (turn ended) — the agent is now idle waiting
-  //   on input, the only window where buffered notifications get stuck.
-  let pendingBgTasks = 0;
-  let parked = false;
-  let parkedAt = 0;
-  let totalNudges = 0;
-
   const pollIpcDuringQuery = () => {
     if (!ipcPolling) return;
     if (shouldClose()) {
@@ -427,25 +423,7 @@ async function runQuery(
     for (const { id, text } of messages) {
       log(`Piping IPC message into active query (${text.length} chars)`);
       stream.push(text, attribution.push(text, [id]));
-      parked = false; // real input starts its own turn; don't nudge on top of it
     }
-
-    // Agent parked with outstanding background work and no fresh input —
-    // inject a reminder to start a turn and flush buffered notifications.
-    if (
-      parked &&
-      pendingBgTasks > 0 &&
-      totalNudges < MAX_NUDGES &&
-      Date.now() - parkedAt >= NUDGE_IDLE_MS
-    ) {
-      totalNudges++;
-      log(
-        `Nudging agent (#${totalNudges}/${MAX_NUDGES}): ${pendingBgTasks} background task(s) pending while parked`,
-      );
-      stream.push(BG_NUDGE_TEXT, attribution.push(BG_NUDGE_TEXT, [], true));
-      parked = false; // a new turn will start; re-arm only after its result
-    }
-
     setTimeout(pollIpcDuringQuery, IPC_POLL_MS);
   };
   setTimeout(pollIpcDuringQuery, IPC_POLL_MS);
@@ -488,16 +466,8 @@ async function runQuery(
       systemPrompt: globalClaudeMd
         ? { type: 'preset' as const, preset: 'claude_code' as const, append: globalClaudeMd }
         : undefined,
-      allowedTools: [
-        'Bash',
-        'Read', 'Write', 'Edit', 'Glob', 'Grep',
-        'WebSearch', 'WebFetch',
-        'Task', 'TaskOutput', 'TaskStop',
-        'TeamCreate', 'TeamDelete', 'SendMessage',
-        'TodoWrite', 'ToolSearch', 'Skill',
-        'NotebookEdit',
-        'mcp__paperclaw__*'
-      ],
+      tools: OFFERED_TOOLS,
+      allowedTools: [...OFFERED_TOOLS, 'mcp__paperclaw__*'],
       env: sdkEnv,
       // The CLI echoes each pushed message back as it consumes it, which is
       // how a result is tied to its inputs (turn-attribution.ts).
@@ -526,9 +496,9 @@ async function runQuery(
     }
   })) {
     // An echoed push is an acknowledgement, not conversation: it is recorded
-    // and kept out of the counts, the log and the nudge state below. So is a
-    // message the CLI replays under its own uuid (an expanded slash command,
-    // an agent-team message), told apart by its text.
+    // and kept out of the counts and the log below. So is a message the CLI
+    // replays under its own uuid (an expanded slash command, an agent-team
+    // message), told apart by its text.
     if (message.type === 'user' && (message as { isReplay?: boolean }).isReplay) {
       const replay = message as { uuid?: string; message?: { content?: unknown } };
       attribution.ack(replay.uuid, replay.message?.content);
@@ -539,65 +509,52 @@ async function runQuery(
     const msgType = message.type === 'system' ? `system/${(message as { subtype?: string }).subtype}` : message.type;
     log(`[msg #${messageCount}] type=${msgType}`);
 
-    // Any streamed message means the agent is actively in a turn; only a
-    // `result` (handled below) parks it again. Clearing here re-arms the
-    // nudge logic cleanly on every turn boundary.
-    parked = false;
-
     if (message.type === 'assistant' && 'uuid' in message) {
       lastAssistantUuid = (message as { uuid: string }).uuid;
     }
 
-    // Count background Task dispatches so we know whether to nudge later.
-    // Replays (on session resume) must not be re-counted.
-    if (message.type === 'assistant' && !(message as { isReplay?: boolean }).isReplay) {
-      const content = (message as { message?: { content?: unknown } }).message?.content;
-      if (Array.isArray(content)) {
-        for (const block of content) {
-          const b = block as { type?: string; name?: string; input?: { run_in_background?: boolean } };
-          if (b?.type === 'tool_use' && b.name === 'Task' && b.input?.run_in_background === true) {
-            pendingBgTasks++;
-            log(`Background Task dispatched; pendingBgTasks=${pendingBgTasks}`);
-          }
-        }
-      }
-    }
-
     if (message.type === 'system' && message.subtype === 'init') {
+      if (newSessionId === undefined) log(`Tools offered: ${JSON.stringify(message.tools)}`);
       newSessionId = message.session_id;
       log(`Session initialized: ${newSessionId}`);
       // One per turn: the turn takes the oldest push still queued.
       attribution.turnStarted();
     }
 
-    if (message.type === 'system' && (message as { subtype?: string }).subtype === 'task_notification') {
-      const tn = message as { task_id: string; status: string; summary: string };
-      if (pendingBgTasks > 0) pendingBgTasks--;
-      if (pendingBgTasks === 0) totalNudges = 0; // pending episode resolved; reset the cap
-      log(`Task notification: task=${tn.task_id} status=${tn.status} summary=${tn.summary}; pendingBgTasks=${pendingBgTasks}`);
+    if (message.type === 'system' && message.subtype === 'task_started') {
+      log(`Task started: task=${message.task_id} type=${message.task_type} backgrounded=${message.is_backgrounded}`);
+      attribution.taskBackgrounded(message.task_id, message.is_backgrounded === true);
+    }
+
+    if (message.type === 'system' && message.subtype === 'task_updated' && message.patch.is_backgrounded !== undefined) {
+      attribution.taskBackgrounded(message.task_id, message.patch.is_backgrounded);
+    }
+
+    if (message.type === 'system' && message.subtype === 'task_notification') {
+      log(`Task notification: task=${message.task_id} status=${message.status} summary=${message.summary}`);
+      // A background task's: the CLI runs it as a turn of its own, unless a
+      // running turn takes it.
+      attribution.taskNotified(message.task_id);
     }
 
     if (message.type === 'result') {
       resultCount++;
-      const textResult = 'result' in message ? (message as { result?: string }).result : null;
+      const textResult = 'result' in message ? message.result : null;
       const turn = attribution.result(message.subtype);
-      log(`Result #${resultCount}: subtype=${message.subtype}${turn ? ` inputs=${JSON.stringify(turn.inputs)}${turn.internal ? ' +internal' : ''}` : ''}${textResult ? ` text=${textResult.slice(0, 200)}` : ''}`);
+      log(`Result #${resultCount}: subtype=${message.subtype}${message.is_error ? ' is_error' : ''}${turn ? ` inputs=${JSON.stringify(turn.inputs)}${turn.internal ? ' +internal' : ''}` : ''}${textResult ? ` text=${textResult.slice(0, 200)}` : ''}`);
       writeOutput({
         status: 'success',
         result: textResult || null,
         newSessionId,
         ...(turn ? { turn } : {}),
+        ...(message.is_error ? { isError: true } : {}),
       });
-      // Turn ended. If background work is still outstanding the agent is now
-      // parked; arm the nudge timer (pollIpcDuringQuery checks the elapsed time).
-      parked = true;
-      parkedAt = Date.now();
     }
   }
 
   ipcPolling = false;
   for (const push of attribution.endQuery()) {
-    log(`Input no result answered: ${JSON.stringify(push.inputs)}${push.nudge ? ' +nudge' : ''} (${push.failed ? 'its turn failed' : push.acked ? 'acknowledged, but no result followed' : 'never acknowledged'})`);
+    log(`Input no result answered: ${JSON.stringify(push.inputs)} (${push.failed ? 'its turn failed' : push.acked ? 'acknowledged, but no result followed' : 'never acknowledged'})`);
   }
   log(`Query done. Messages: ${messageCount}, results: ${resultCount}, lastAssistantUuid: ${lastAssistantUuid || 'none'}, closedDuringQuery: ${closedDuringQuery}`);
   return { newSessionId, lastAssistantUuid, closedDuringQuery };
