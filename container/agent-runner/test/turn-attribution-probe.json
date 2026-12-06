@@ -1,6 +1,35 @@
 {
-  "sdkVersion": "0.2.34",
-  "sourceHash": "175491dc83a499dc0b39472b12f3dfffedb7542b7134de51cd3fd99edbc6ca07",
+  "sdkVersion": "0.3.337",
+  "sourceHash": "641af3d3f764f8724ac4f4e1b1096d19f42ba145b7c6ceee5e2e6e301f29b4be",
+  "offeredTools": [
+    [
+      "Bash",
+      "Edit",
+      "Glob",
+      "Grep",
+      "NotebookEdit",
+      "Read",
+      "SendMessage",
+      "Skill",
+      "Task",
+      "TaskCreate",
+      "TaskGet",
+      "TaskList",
+      "TaskStop",
+      "TaskUpdate",
+      "ToolSearch",
+      "WebFetch",
+      "WebSearch",
+      "Write",
+      "mcp__paperclaw__cancel_task",
+      "mcp__paperclaw__list_tasks",
+      "mcp__paperclaw__pause_task",
+      "mcp__paperclaw__register_group",
+      "mcp__paperclaw__resume_task",
+      "mcp__paperclaw__schedule_task",
+      "mcp__paperclaw__send_message"
+    ]
+  ],
   "outputs": [
     {
       "case": "start-up drain",
@@ -83,13 +112,15 @@
       "subtype": "success"
     },
     {
-      "case": "error before any message",
+      "case": "no content in the first response",
       "status": "success",
       "result": null,
       "turn": {
-        "inputs": []
+        "inputs": [
+          "r-nothing"
+        ]
       },
-      "subtype": "error_during_execution"
+      "subtype": "success"
     },
     {
       "case": "background dispatch",
@@ -103,9 +134,20 @@
       "subtype": "success"
     },
     {
-      "case": "nudge-only",
+      "case": "follow-up while a background task runs",
       "status": "success",
-      "result": "ANSWER none",
+      "result": "ANSWER PROBE-DURINGBG",
+      "turn": {
+        "inputs": [
+          "r-during-bg"
+        ]
+      },
+      "subtype": "success"
+    },
+    {
+      "case": "task notification",
+      "status": "success",
+      "result": "ANSWER task notification",
       "turn": {
         "inputs": [],
         "internal": true
@@ -126,7 +168,7 @@
     {
       "case": "slash command: local",
       "status": "success",
-      "result": null,
+      "result": "Estimated cost:        $0.0019\nTotal duration (API):  7s\nTotal duration (wall): 21s\nTotal code changes:    0 lines added, 0 lines removed\nUsage by model:\n   claude-sonnet-4-5:  180 input, 90 output, 0 cache read, 0 cache write ($0.0019)\nPrompt cache (main):   1 request · 0% of input tokens from cache · no misses · no prompt caching reported by the API",
       "turn": {
         "inputs": [
           "r-cost"
@@ -137,7 +179,7 @@
     {
       "case": "slash command: unknown",
       "status": "success",
-      "result": "Unknown skill: nonexistent-cmd",
+      "result": "ANSWER PROBE-UNKNOWN",
       "turn": {
         "inputs": [
           "r-unknown"
@@ -159,7 +201,7 @@
     {
       "case": "slash command as its own turn",
       "status": "success",
-      "result": "Unknown skill: nonexistent-cmd",
+      "result": "ANSWER PROBE-LATE",
       "turn": {
         "inputs": [
           "r-late-command"
@@ -179,20 +221,31 @@
       "subtype": "success"
     },
     {
-      "case": "team created",
+      "case": "background agent dispatched, before an unknown command",
       "status": "success",
       "result": "ANSWER after-tool",
       "turn": {
         "inputs": [
-          "r-team"
+          "r-agent-2"
         ]
       },
       "subtype": "success"
     },
     {
-      "case": "agent-team message",
+      "case": "turn running when a notification and an unknown command came",
       "status": "success",
-      "result": "ANSWER team message",
+      "result": "ANSWER PROBE-NOTESLOW",
+      "turn": {
+        "inputs": [
+          "r-note-slow-2"
+        ]
+      },
+      "subtype": "success"
+    },
+    {
+      "case": "notification turn ahead of an unknown command",
+      "status": "success",
+      "result": "ANSWER task notification",
       "turn": {
         "inputs": [],
         "internal": true
@@ -200,55 +253,12 @@
       "subtype": "success"
     },
     {
-      "case": "follow-up after the team message",
+      "case": "unknown command behind a notification turn",
       "status": "success",
-      "result": "ANSWER PROBE-AFTERTEAM",
+      "result": "ANSWER PROBE-BEHINDNOTE",
       "turn": {
         "inputs": [
-          "r-after-team"
-        ]
-      },
-      "subtype": "success"
-    },
-    {
-      "case": "team created, before an unknown command",
-      "status": "success",
-      "result": "ANSWER after-tool",
-      "turn": {
-        "inputs": [
-          "r-team-2"
-        ]
-      },
-      "subtype": "success"
-    },
-    {
-      "case": "turn running when a team message and an unknown command came",
-      "status": "success",
-      "result": "ANSWER PROBE-TEAMSLOW",
-      "turn": {
-        "inputs": [
-          "r-team-slow-2"
-        ]
-      },
-      "subtype": "success"
-    },
-    {
-      "case": "team message ahead of an unknown command",
-      "status": "success",
-      "result": "ANSWER team message",
-      "turn": {
-        "inputs": [],
-        "internal": true
-      },
-      "subtype": "success"
-    },
-    {
-      "case": "unknown command behind a team message",
-      "status": "success",
-      "result": "Unknown skill: nonexistent-cmd",
-      "turn": {
-        "inputs": [
-          "r-unknown-behind-team"
+          "r-unknown-behind-note"
         ]
       },
       "subtype": "success"
@@ -265,31 +275,31 @@
       "subtype": "success"
     },
     {
-      "case": "team created, before a skill",
+      "case": "background agent dispatched, before a skill",
       "status": "success",
       "result": "ANSWER after-tool",
       "turn": {
         "inputs": [
-          "r-team-3"
+          "r-agent-3"
         ]
       },
       "subtype": "success"
     },
     {
-      "case": "turn running when a team message and a skill came",
+      "case": "turn running when a notification and a skill came",
       "status": "success",
-      "result": "ANSWER PROBE-TEAMSLOW",
+      "result": "ANSWER PROBE-NOTESLOW",
       "turn": {
         "inputs": [
-          "r-team-slow-3"
+          "r-note-slow-3"
         ]
       },
       "subtype": "success"
     },
     {
-      "case": "team message ahead of a skill",
+      "case": "notification turn ahead of a skill",
       "status": "success",
-      "result": "ANSWER team message",
+      "result": "ANSWER task notification",
       "turn": {
         "inputs": [],
         "internal": true
@@ -297,12 +307,12 @@
       "subtype": "success"
     },
     {
-      "case": "skill behind a team message",
+      "case": "skill behind a notification turn",
       "status": "success",
       "result": "ANSWER skill body",
       "turn": {
         "inputs": [
-          "r-skill-behind-team"
+          "r-skill-behind-note"
         ]
       },
       "subtype": "success"
@@ -325,6 +335,7 @@
       "turn": {
         "inputs": []
       },
+      "isError": true,
       "subtype": "error_max_turns"
     },
     {
@@ -341,16 +352,19 @@
     {
       "case": "stream broke after its acknowledgement",
       "status": "success",
-      "result": null,
+      "result": "API Error: API returned an empty or malformed response (HTTP 200) — check for a proxy or gateway intercepting the request. Response: content-type event-stream, body is an event stream (the non-streaming request was answered with a stream), 255 bytes, request-id req_probe, intermediary headers transfer-encoding. This was the non-streaming retry of streaming request req_probe, which failed with: no_events, StreamNoEventsError; 1 stream event received, first after 4 ms, none in the final 1 ms.",
       "turn": {
-        "inputs": []
+        "inputs": [
+          "r-broken"
+        ]
       },
-      "subtype": "error_during_execution"
+      "isError": true,
+      "subtype": "success"
     },
     {
       "case": "follow-up after a broken stream",
       "status": "success",
-      "result": "ANSWER PROBE-AFTERBROKEN after: user PROBE-BROKEN, assistant tool_use, user tool_result, assistant (no content), user PROBE-AFTERBROKEN",
+      "result": "ANSWER PROBE-AFTERBROKEN after: user PROBE-BROKEN, assistant tool_use, user tool_result+PROBE-AFTERBROKEN",
       "turn": {
         "inputs": [
           "r-after-broken"
@@ -361,11 +375,65 @@
     {
       "case": "slash command after a broken stream",
       "status": "success",
-      "result": null,
+      "result": "Estimated cost:        $0.0003\nTotal duration (API):  0s\nTotal duration (wall): 2s\nTotal code changes:    0 lines added, 0 lines removed\nUsage by model:\n   claude-sonnet-4-5:  30 input, 11 output, 0 cache read, 0 cache write ($0.0003)\nPrompt cache (main):   3 requests · 0% of input tokens from cache · no misses · no prompt caching reported by the API",
       "turn": {
         "inputs": [
           "r-cost-after-broken"
         ]
+      },
+      "subtype": "success"
+    },
+    {
+      "case": "task list tools",
+      "status": "success",
+      "result": "ANSWER task tools, failed: 0",
+      "turn": {
+        "inputs": [
+          "r-task-tools"
+        ]
+      },
+      "subtype": "success"
+    },
+    {
+      "case": "long foreground shell call",
+      "status": "success",
+      "result": "ANSWER after-tool",
+      "turn": {
+        "inputs": [
+          "r-long-bash"
+        ]
+      },
+      "subtype": "success"
+    },
+    {
+      "case": "second long foreground shell call",
+      "status": "success",
+      "result": "ANSWER after-tool",
+      "turn": {
+        "inputs": [
+          "r-long-bash-2"
+        ]
+      },
+      "subtype": "success"
+    },
+    {
+      "case": "background dispatch, then its input closes",
+      "status": "success",
+      "result": "ANSWER after-tool",
+      "turn": {
+        "inputs": [
+          "r-bg-close"
+        ]
+      },
+      "subtype": "success"
+    },
+    {
+      "case": "task notification after its input closed",
+      "status": "success",
+      "result": "ANSWER task notification",
+      "turn": {
+        "inputs": [],
+        "internal": true
       },
       "subtype": "success"
     },
@@ -383,12 +451,13 @@
     {
       "case": "usage-limit refusal",
       "status": "success",
-      "result": "You've hit your limit · resets 12:51pm (UTC)",
+      "result": "You've hit your 5-hour limit · resets 4:54pm (UTC)",
       "turn": {
         "inputs": [
           "r-refused"
         ]
       },
+      "isError": true,
       "subtype": "success"
     },
     {
@@ -407,6 +476,14 @@
           "r-resent"
         ]
       },
+      "subtype": "success"
+    },
+    {
+      "case": "long foreground shell call with replay broken",
+      "status": "success",
+      "result": "ANSWER after-tool",
+      "turn": null,
+      "attribution": "off",
       "subtype": "success"
     },
     {
@@ -451,9 +528,8 @@
     }
   ],
   "runnerNotes": [
-    "Input no result answered: [\"r-nothing\"] (never acknowledged)",
     "Input no result answered: [\"r-max-turns\"] (its turn failed)",
-    "Input no result answered: [\"r-broken\"] (its turn failed)",
+    "Turn attribution off for this container: a success result followed no replayed input, so replay is not working",
     "Turn attribution off for this container: a success result followed no replayed input, so replay is not working"
   ],
   "reusedUuid": {

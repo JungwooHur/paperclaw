@@ -8,63 +8,52 @@ The container buildkit caches the build context aggressively. `--no-cache` alone
 
 ## Bash hook
 
-The CLI bundled with the pinned agent SDK (0.2.34, CLI 2.1.34) runs a Bash
-command as `eval <quoted command>`. Unless the command holds a heredoc or a `<`
-input redirect, the CLI also means to give it `/dev/null` for stdin, and that is
-where it breaks:
-
-- A piped command with no backtick, no `$(` and no `for`/`while`/`until`/`if`/
-  `case`/`select` word is split with shell-quote's `parse`, which gets no
-  environment, and joined again around an inserted `< /dev/null`: every `$VAR`
-  and `${...}` comes out empty.
-- Any other command, piped or not, is quoted by shell-quote with `<` and
-  `/dev/null` as quoted words, and `eval` appends the redirect to the command
-  text, so only its last simple command reads `/dev/null`. A pipe's last stage
-  stops reading the pipe, and an earlier command reads the CLI's own stdin: a
-  `read` there waits until the CLI moves the call to the background. Only an
-  unpiped command holding a quoted string that spans lines escapes this: it is
-  single-quoted whole with the redirect on `eval`.
-
-The CLI does not count a heredoc in a command that also holds a shift such as
-`1 << 2` or `$((x << y))`.
-
-A command holding a heredoc or a `<` input redirect gets no redirect. It is
-single-quoted whole when it holds a heredoc or a quoted string that spans lines,
-and quoted by shell-quote otherwise, which keeps the text except that each `!`
-gains a backslash when the text holds a `'`.
-
-Both failures showed as "NOTION_TOKEN is empty": `curl ... -H
-"Authorization: Bearer $NOTION_TOKEN" | head` sent an empty token (Notion
-answers 401), and `curl ... | python3 -c "...for..."` failed with
-`JSONDecodeError`, while `env` in the same shell showed the token set. The
-agent skipped its Notion writes and reported a token problem.
-
 The runner's PreToolUse hook (`container/agent-runner/src/bash-hook.ts`) puts
-two lines before every command:
+`unset ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN 2>/dev/null; ` before every
+Bash command, so the agent's commands cannot read the SDK's auth token
+(docs/SECURITY.md). The command follows on the same line, last: the CLI reads
+the exit status by the first word of the last command, so `grep`, `rg`,
+`find`, `diff`, `test` and `[` exiting 1 stay no error.
 
-```
-unset ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN 2>/dev/null; exec </dev/null; : '
-'
-<command>
-```
+The hook adds nothing else because the CLI bundled with the pinned SDK (CLI
+2.1.337) passes a command to bash as written, with `/dev/null` for its stdin.
+`container/agent-runner/test/bash-hook.test.ts` runs Bash calls through that
+CLI against a fake Messages API, with and without the hook, and fails once a
+command, piped or not, stops running as written. An older CLI rewrote piped
+commands and erased every `$VAR` in them, which showed as the agent reporting
+an empty `NOTION_TOKEN` while `env` showed it set.
 
-- `exec </dev/null` is a `<` input redirect and `: '<newline>'` a quoted
-  string that spans lines, so the CLI single-quotes the whole text with no
-  redirect: bash gets the command verbatim, and `exec` gives every command
-  `/dev/null` for stdin.
-- The command stays last. The CLI takes the first word of the last command to
-  read the exit status, and `grep`, `rg`, `find`, `diff`, `test` and `[`
-  exiting 1 is no error; a wrapper around the command would hide that word and
-  turn a `grep` with no match into an error.
+## Tools
 
-What remains: bash reports an error or `$LINENO` on line k of a command a few
-lines past k, by an offset that depends on the host's bash.
+The runner offers the agent the built-in tools in `OFFERED_TOOLS`
+(`container/agent-runner/src/index.ts`, passed as the SDK's `tools`) and every
+MCP tool, and logs the set it was offered at each query's first turn
+(`Tools offered:`). A tool the CLI adds, or a server-side flag turns on
+(`PushNotification` and `DesignSync` on CLI 2.1.337), is not offered until it
+is listed there. These stay out:
 
-CLI 2.1.112 (SDK 0.2.112) quotes every command whole and puts `< /dev/null` on
-`eval` itself; #164 tracks that bump. `container/agent-runner/test/bash-hook.test.ts`
-runs Bash calls through the bundled CLI against a fake Messages API, with and
-without the hook, and fails once the CLI stops erasing a `$VAR` in a piped
-command.
+- `Monitor` runs a shell command the Bash hook never sees, so the command can
+  read the auth token. `Workflow` runs scripts whose agents and shells no
+  probe covers.
+- `CronCreate`, `CronDelete`, `CronList` and `ScheduleWakeup` schedule
+  prompts the CLI fires later as turns that replay nothing, which trips the
+  replay guard (docs/SPEC.md, "Turn Attribution"), and the schedules die with
+  the container. `RemoteTrigger` runs agents on claude.ai under the owner's
+  account. The bot schedules through `mcp__paperclaw__schedule_task`.
+- `EnterWorktree` and `ExitWorktree` run git, and with it any git hook,
+  outside the Bash hook. `ListAgents`, `PushNotification`, `DesignSync` and
+  `ReportFindings` reach outside the chat or serve a terminal UI the bot has
+  none of.
+
+The task list tools (`TaskCreate`, `TaskGet`, `TaskList`, `TaskUpdate`) run
+no shell, and the probe's `task list tools` case shows their turn attributed.
+CLI 2.1.337 has no `TaskOutput`, `TodoWrite`, `TeamCreate` or `TeamDelete`:
+the agent reads a background agent's result from the `<result>` of the
+notification that starts its next turn.
+
+`container/agent-runner/test/turn-attribution-probe.test.ts` pins the set
+the probe was offered, so an SDK bump that renames or drops a listed tool
+fails there until `OFFERED_TOOLS` follows it.
 
 ## NotebookLM wrapper
 

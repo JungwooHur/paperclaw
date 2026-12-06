@@ -3,16 +3,16 @@
  *
  * When the account behind the OAuth token runs out of quota, the CLI answers
  * every request with one sentence ("You've hit your limit · resets Oct 14, 10am
- * (Asia/Seoul)") and the in-container agent runner passes it on as a successful
- * result. Taken at face value, that sentence goes out as the reply and the work
- * counts as done. This module recognises it and keeps the window it opens in
+ * (Asia/Seoul)"), a result the in-container agent runner flags `isError`.
+ * Taken at face value, that sentence goes out as the reply and the work counts
+ * as done. This module recognises it, on a flagged result only (an answer
+ * worded like it is an answer), and keeps the window it opens in
  * router_state, so the message path and the scheduler can both hold their work
  * until the reset, across a restart, and the user is told once per window. An
  * answer inside the window shows the limit has lifted and closes it.
  */
 import { OUTPUT_LANGUAGE, TIMEZONE } from './config.js';
 import { getRouterState, setRouterState } from './db.js';
-import cliSentences from './usage-limit-cli-sentences.json' with { type: 'json' };
 
 export interface UsageLimit {
   resetsAt: Date;
@@ -28,23 +28,12 @@ export interface UsageLimitHit {
 }
 
 // Anchored: the CLI's result is the sentence itself, while an answer that
-// merely mentions it must not be swallowed. These are the CLI's sentences for
-// a refused request, one per limit (plain when extra usage is also refused);
-// its warnings ("You've used 90% of…") leave the request running and are not.
+// merely mentions it must not be swallowed. These are the heads of the CLI's
+// sentences for a refused request: one per limit, its usage credits, and the
+// org's or seat's settings that refuse them; its warnings ("You've used 90%
+// of…") leave the request running and are not.
 const LIMIT_PATTERN =
-  /^\s*(?:you['’]ve hit your (?:(?:session|weekly|opus|sonnet|usage)\s+)?limit|you['’]re out of extra usage)\b/i;
-// The error messages the CLI writes as a turn's result in place of an
-// answer. The runner forwards those results as successes (it does not pass
-// is_error on), so only the text tells them apart. Each is a whole sentence
-// the CLI's own code makes, read out of the bundle the container pins by
-// scripts/extract-usage-limit-sentences.ts, with the parts it fills in left
-// free: an answer that only starts with an error's words is an answer.
-const CLI_ERRORS = cliSentences.errors.map(errorPattern);
-// Except this head, which the CLI always follows with a status or a reason,
-// and composes in more places than any list of sentences would keep up with.
-// Without its space: the result is trimmed, and an Error with no message
-// leaves "API Error: " with nothing after it.
-const API_ERROR_PREFIX = 'API Error:';
+  /^\s*(?:you['’]ve hit your (?:[\w'’-]+\s+){0,3}(?:limit|budget)\b|you['’]re out of usage credits\b|your org is out of usage\b|your seat type doesn['’]t include usage\b|your usage allocation has been disabled by your admin\b|your group['’]s usage limit is set to \$0|this service is disabled for your org\b|usage is paused for your organization\b)/i;
 // "resets Oct 14, 10am (Asia/Seoul)", "resets Jan 2, 2027, 1am (Asia/Seoul)",
 // "resets 10am (Asia/Seoul)", "resets 10:30pm". The CLI adds the date only
 // when the reset is more than a day ahead, and the year only when it differs.
@@ -106,41 +95,16 @@ export function isUsageLimit(text: string): boolean {
 }
 
 /**
- * Whether a result is the agent's own answer: text that is neither the CLI's
- * usage-limit refusal nor one of its error messages. Only an answer shows that
- * a request got through and its work ran.
+ * Whether a result is the agent's own answer: text the runner does not flag
+ * as an error (`isError`, the SDK result's is_error), which every usage-limit
+ * refusal is. Only an answer shows that a request got through and its work
+ * ran.
  */
-export function isAgentAnswer(text: string | null | undefined): boolean {
-  const result = text?.trim();
-  if (!result) return false;
-  return (
-    !isUsageLimit(result) &&
-    !result.startsWith(API_ERROR_PREFIX) &&
-    !CLI_ERRORS.some((pattern) => pattern.test(result))
-  );
-}
-
-/**
- * The whole text a template stands for: {message} and {value} are free, and
- * may be empty (an Error with no message). The spaces beside a filled-in part
- * are matched as part of it, since the text is trimmed: "API Error: " with
- * nothing after it arrives as "API Error:". A part that opens the template is
- * one token (the CLI puts a count there), or an answer that ends by quoting
- * the error would be taken for it.
- */
-function errorPattern(template: string): RegExp {
-  const parts = template.split(/\{(?:message|value)\}/);
-  const fixed = parts.map((part, i) => {
-    let text = part;
-    if (i > 0) text = text.trimStart();
-    if (i < parts.length - 1) text = text.trimEnd();
-    return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  });
-  const free = fixed.slice(1).map((text, i) => {
-    const part = i === 0 && fixed[0] === '' ? '\\S{0,20}\\s*' : '[\\s\\S]*?';
-    return part + text;
-  });
-  return new RegExp(`^${fixed[0]}${free.join('')}$`);
+export function isAgentAnswer(
+  text: string | null | undefined,
+  isError: boolean,
+): boolean {
+  return !!text?.trim() && !isError;
 }
 
 /**
@@ -239,7 +203,7 @@ export function usageLimitResetsAt(now: Date = new Date()): Date | null {
 
 /**
  * Closes the open window on an answer: a request got through, so the limit no
- * longer holds (extra usage, or quota back before the stated reset). Returns
+ * longer holds (usage credits, or quota back before the stated reset). Returns
  * whether it closed one, so the caller can run the held work now. The
  * announced reset stays, and the close is recorded with the window's reset:
  * if it was wrong, the refusal of the retry, which comes within
@@ -247,9 +211,10 @@ export function usageLimitResetsAt(now: Date = new Date()): Date | null {
  */
 export function closeUsageLimitOnAnswer(
   text: string | null | undefined,
+  isError: boolean,
   now: Date = new Date(),
 ): boolean {
-  if (!isAgentAnswer(text)) return false;
+  if (!isAgentAnswer(text, isError)) return false;
   const resetsAt = usageLimitResetsAt(now);
   if (resetsAt === null) return false;
   setRouterState(LIMITED_UNTIL_KEY, '');

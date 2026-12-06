@@ -102,30 +102,6 @@ describe('a result', () => {
     });
   });
 
-  it('marks a turn only the nudge started as internal, answering no input', () => {
-    const attribution = new TurnAttribution();
-    const nudge = attribution.push('reminder', [], true);
-    attribution.turnStarted();
-    attribution.ack(nudge);
-    expect(attribution.result('success')).toEqual({
-      inputs: [],
-      internal: true,
-    });
-  });
-
-  it('answers the file a nudge was merged with', () => {
-    const attribution = new TurnAttribution();
-    const nudge = attribution.push('reminder', [], true);
-    attribution.turnStarted();
-    const file = attribution.push('f', ['f']);
-    attribution.ack(nudge);
-    attribution.ack(file);
-    expect(attribution.result('success')).toEqual({
-      inputs: ['f'],
-      internal: true,
-    });
-  });
-
   it('counts an input once however often it is acknowledged', () => {
     const attribution = new TurnAttribution();
     const a = attribution.push('a', ['a']);
@@ -170,7 +146,7 @@ describe('a result', () => {
     attribution.ack(b);
     expect(attribution.result('success')).toEqual({ inputs: ['b'] });
     expect(attribution.endQuery()).toEqual([
-      { inputs: ['a'], nudge: false, acked: true, failed: true },
+      { inputs: ['a'], acked: true, failed: true },
     ]);
   });
 
@@ -202,7 +178,7 @@ describe('a result', () => {
     attribution.ack(c);
     expect(attribution.result('success')).toEqual({ inputs: ['c'] });
     expect(attribution.endQuery()).toEqual([
-      { inputs: ['a', 'b'], nudge: false, acked: true, failed: true },
+      { inputs: ['a', 'b'], acked: true, failed: true },
     ]);
   });
 });
@@ -258,6 +234,142 @@ describe('a turn the CLI started itself', () => {
     attribution.turnStarted();
     attribution.ack(FOREIGN);
     expect(attribution.result('success')).toEqual({ inputs: ['c'] });
+  });
+});
+
+/** A background agent started and finished, as the stream reports it. */
+function backgroundAgentDone(attribution: TurnAttribution, id = 'agent'): void {
+  attribution.taskBackgrounded(id, true);
+  attribution.taskNotified(id);
+}
+
+describe('a turn the CLI started for a task notification', () => {
+  // A background task or a team member finished: the CLI reports it
+  // (`system/task_notification`) and runs the notification as a turn of its
+  // own, which replays nothing.
+  it('answers no input, is internal, and keeps attribution on', () => {
+    const log = vi.fn();
+    const attribution = new TurnAttribution(log);
+    const a = attribution.push('a', ['a']);
+    attribution.turnStarted();
+    attribution.ack(a);
+    expect(attribution.result('success')).toEqual({ inputs: ['a'] });
+
+    backgroundAgentDone(attribution);
+    attribution.turnStarted();
+    expect(attribution.result('success')).toEqual({
+      inputs: [],
+      internal: true,
+    });
+    expect(log).not.toHaveBeenCalled();
+
+    const b = attribution.push('b', ['b']);
+    attribution.turnStarted();
+    attribution.ack(b);
+    expect(attribution.result('success')).toEqual({ inputs: ['b'] });
+  });
+
+  it('is told apart after a host turn the notification came during', () => {
+    // Reported while a follow-up's turn ran, and run after it.
+    const attribution = new TurnAttribution();
+    const a = attribution.push('a', ['a']);
+    attribution.turnStarted();
+    attribution.ack(a);
+    backgroundAgentDone(attribution);
+    expect(attribution.result('success')).toEqual({ inputs: ['a'] });
+
+    attribution.turnStarted();
+    expect(attribution.result('success')).toEqual({
+      inputs: [],
+      internal: true,
+    });
+  });
+
+  it('leaves a push queued behind it to the turn that takes it', () => {
+    const attribution = new TurnAttribution();
+    backgroundAgentDone(attribution);
+    const a = attribution.push('a', ['a']);
+    attribution.turnStarted();
+    expect(attribution.result('success')).toEqual({
+      inputs: [],
+      internal: true,
+    });
+    attribution.turnStarted();
+    attribution.ack(a);
+    expect(attribution.result('success')).toEqual({ inputs: ['a'] });
+  });
+
+  it('excuses one unreplayed result per notification, no more', () => {
+    const attribution = new TurnAttribution();
+    backgroundAgentDone(attribution);
+    attribution.turnStarted();
+    expect(attribution.result('success')).toEqual({
+      inputs: [],
+      internal: true,
+    });
+    attribution.push('a', ['a']);
+    attribution.turnStarted();
+    expect(attribution.result('success')).toBeUndefined();
+  });
+  it('is told apart for a shell call moved to the background', () => {
+    const attribution = new TurnAttribution();
+    attribution.taskBackgrounded('shell', false);
+    attribution.taskBackgrounded('shell', true);
+    attribution.taskNotified('shell');
+    attribution.turnStarted();
+    expect(attribution.result('success')).toEqual({
+      inputs: [],
+      internal: true,
+    });
+  });
+});
+
+describe('a foreground task notification', () => {
+  // A shell call that runs past a few seconds is registered as a task, in
+  // the foreground, and reported when it ends, inside the turn that waits on
+  // it. That turn is the host's: the notification starts none.
+  const longShell = (attribution: TurnAttribution) => {
+    attribution.taskBackgrounded('shell', false);
+    attribution.taskNotified('shell');
+  };
+
+  it('excuses no unreplayed result: broken replay still trips the guard', () => {
+    const attribution = new TurnAttribution();
+    attribution.push('a', ['a']);
+    attribution.turnStarted();
+    longShell(attribution);
+    expect(attribution.result('success')).toBeUndefined();
+  });
+
+  it('is not saved up for a later turn that replays nothing', () => {
+    const attribution = new TurnAttribution();
+    const a = attribution.push('a', ['a']);
+    attribution.turnStarted();
+    attribution.ack(a);
+    longShell(attribution);
+    expect(attribution.result('success')).toEqual({ inputs: ['a'] });
+
+    attribution.push('b', ['b']);
+    attribution.turnStarted();
+    expect(attribution.result('success')).toBeUndefined();
+  });
+
+  it('counts for no task the stream never reported started', () => {
+    const attribution = new TurnAttribution();
+    attribution.push('a', ['a']);
+    attribution.turnStarted();
+    attribution.taskNotified('unknown');
+    expect(attribution.result('success')).toBeUndefined();
+  });
+
+  it('counts for no background task of an earlier query', () => {
+    const attribution = new TurnAttribution();
+    attribution.taskBackgrounded('agent', true);
+    attribution.endQuery();
+    attribution.push('a', ['a']);
+    attribution.turnStarted();
+    attribution.taskNotified('agent');
+    expect(attribution.result('success')).toBeUndefined();
   });
 });
 
@@ -464,7 +576,7 @@ describe('a slash command', () => {
     attribution.ack(b);
     expect(attribution.result('success')).toEqual({ inputs: ['b'] });
     expect(attribution.endQuery()).toEqual([
-      { inputs: ['r0'], nudge: false, acked: true, failed: true },
+      { inputs: ['r0'], acked: true, failed: true },
     ]);
   });
 
@@ -583,8 +695,8 @@ describe('the end of a query', () => {
     attribution.push('never-taken', ['never-taken']);
     attribution.ack(attribution.push('merged', ['taken-without-result']));
     expect(attribution.endQuery()).toEqual([
-      { inputs: ['never-taken'], nudge: false, acked: false },
-      { inputs: ['taken-without-result'], nudge: false, acked: true },
+      { inputs: ['never-taken'], acked: false },
+      { inputs: ['taken-without-result'], acked: true },
     ]);
   });
 
@@ -595,7 +707,7 @@ describe('the end of a query', () => {
     attribution.ack(a);
     attribution.result('error_during_execution');
     expect(attribution.endQuery()).toEqual([
-      { inputs: ['a'], nudge: false, acked: true, failed: true },
+      { inputs: ['a'], acked: true, failed: true },
     ]);
     // The next query is a new CLI, which never saw them.
     const b = attribution.push('b', ['b']);

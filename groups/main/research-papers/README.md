@@ -152,15 +152,14 @@ would otherwise run to the end.
 
 `papers_queue.json` is driven by an agent INSIDE a container, and the dispatcher
 pattern has it fan out background subagents and then *wait* for their
-notifications. That only holds in INTERACTIVE mode, where an incoming message
-re-invokes the agent. **A scheduled task is a one-shot container**: it takes no
-piped messages, so the agent gets exactly ONE turn, and `task-scheduler.ts` closes
-the container shortly after that turn ends, killing every in-flight background
-subagent with it (`docs/SPEC.md`, "How Scheduling Works"). **Prose can't fix this: the agent does exactly what it says;
-the runtime kills it.** So there are two layers — `groups/main/CLAUDE.md` requires a
-scheduled run to POLL `TaskOutput` to completion instead of ending its turn (so a
-run makes real progress), and **`sweep_batch_queue.py` runs on the 5-minute
-healer** as the structural backstop: a queue with `pending`/`in_progress` work,
+notifications. **A scheduled task takes no piped messages**: `task-scheduler.ts`
+closes the container's input shortly after its first turn ends, and the CLI exits
+once no background subagent is running, having run a turn for each one's
+notification (`docs/SPEC.md`, "How Scheduling Works"). So there are two layers —
+`groups/main/CLAUDE.md` has a scheduled run end each turn after dispatching and
+carry the batch on in the turn each notification starts, and
+**`sweep_batch_queue.py` runs on the 5-minute healer** as the structural backstop
+for a container that dies mid-batch (a crash, a deploy, a restart): a queue with `pending`/`in_progress` work,
 untouched ≥20 min, with NO agent container alive, gets its dead `in_progress`
 entries reconciled back to `pending` and a fresh resume scheduled. Guarded against
 misfiring — it writes nothing while a container is up or the queue is being

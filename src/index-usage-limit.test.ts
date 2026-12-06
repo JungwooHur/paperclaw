@@ -60,6 +60,7 @@ import {
 } from './task-scheduler.js';
 import { Channel, NewMessage, RegisteredGroup } from './types.js';
 import {
+  isUsageLimit,
   recordUsageLimit,
   usageLimitHeldUntil,
   usageLimitResetsAt,
@@ -87,6 +88,15 @@ const channel: Channel = {
   setTyping: async () => {},
 };
 
+/**
+ * The runner's `isError` on a result these tests send: the CLI flags every
+ * usage-limit refusal, and no answer they send through this is worded like
+ * one.
+ */
+function flag(result: string | null): { isError?: true } {
+  return result !== null && isUsageLimit(result) ? { isError: true } : {};
+}
+
 function agentReplies(...results: string[]): void {
   vi.mocked(runContainerAgent).mockImplementation(
     async (_group, input, _onProcess, onOutput) => {
@@ -96,6 +106,7 @@ function agentReplies(...results: string[]): void {
           status: 'success',
           result,
           newSessionId: 'session-new',
+          ...flag(result),
         };
         await onOutput?.(output);
       }
@@ -239,6 +250,7 @@ describe('a message answered with the usage limit', () => {
         await onOutput?.({
           status: 'success',
           result: LIMIT,
+          isError: true,
           newSessionId: 'session-new',
         });
         await onOutput?.({
@@ -322,6 +334,7 @@ describe('a message answered with the usage limit', () => {
         await onOutput?.({
           status: 'success',
           result: LIMIT,
+          isError: true,
           newSessionId: 'session-new',
         });
         return { status: 'success', result: null, newSessionId: 'session-new' };
@@ -351,6 +364,7 @@ describe('a message answered with the usage limit', () => {
             status: 'success',
             result,
             newSessionId: 'session-new',
+            ...flag(result),
           });
         const m2 = userSays('m2', 'and section 3?', NOW - 40_000);
         _pipeToActiveContainer(CHAT, channel, [m2]);
@@ -419,7 +433,10 @@ describe('an answer inside an open window', () => {
    * Runs m1 in a container that answers with `result` after the window opened
    * under it (a scheduled run refused meanwhile), with m2 held, not piped.
    */
-  async function answeredInsideWindow(result: string): Promise<void> {
+  async function answeredInsideWindow(
+    result: string,
+    isError?: true,
+  ): Promise<void> {
     userSays('m1', 'what is section 2 about?', NOW - 60_000);
     vi.mocked(runContainerAgent).mockImplementationOnce(
       async (_group, _input, _onProcess, onOutput) => {
@@ -430,6 +447,7 @@ describe('an answer inside an open window', () => {
           status: 'success',
           result,
           newSessionId: 'session-new',
+          ...(isError ? { isError } : {}),
         });
         return { status: 'success', result: null, newSessionId: 'session-new' };
       },
@@ -462,7 +480,7 @@ describe('an answer inside an open window', () => {
   });
 
   it('keeps the window open on an API error', async () => {
-    await answeredInsideWindow('API Error: 500 {"type":"error"}');
+    await answeredInsideWindow('API Error: 500 {"type":"error"}', true);
     expect(usageLimitHeldUntil()).not.toBeNull();
     expect(enqueueMessageCheck).not.toHaveBeenCalled();
   });
@@ -534,7 +552,12 @@ describe('messages held for a container that is still running', () => {
     onOutput: (output: ContainerOutput) => Promise<void>,
     result: string,
   ): Promise<void> {
-    await onOutput({ status: 'success', result, newSessionId: 'session-new' });
+    await onOutput({
+      status: 'success',
+      result,
+      newSessionId: 'session-new',
+      ...flag(result),
+    });
     await onOutput({
       status: 'success',
       result: null,
@@ -580,7 +603,7 @@ describe('messages held for a container that is still running', () => {
     // answer that came before it.
     await answer(
       onOutput,
-      "You're out of extra usage · resets Oct 14, 10am (Asia/Seoul)",
+      "You're out of usage credits · resets Oct 14, 10am (Asia/Seoul)",
     );
     expect(getRouterState('last_agent_timestamp')).toBe(m1Cursor);
     exitContainer();
@@ -891,6 +914,7 @@ describe('the scheduler, started as main() starts it', () => {
             status: 'success',
             result,
             newSessionId: 'session-task',
+            ...flag(result),
           });
         });
         return {
@@ -904,6 +928,19 @@ describe('the scheduler, started as main() starts it', () => {
     startSchedulerLoop(_schedulerDependencies());
     await vi.advanceTimersByTimeAsync(10);
   }
+
+  it('forwards each turn of a run without its <internal> blocks', async () => {
+    sendMessage.mockClear();
+    await runScheduledTask(async (turn) => {
+      await turn('<internal>Dispatched 2 papers.</internal>');
+      await turn('<internal>Paper 1 is done; 1 left.</internal>');
+      await turn('<internal>Paper 2 is done.</internal>Batch done: 2 papers.');
+    });
+
+    expect(sendMessage.mock.calls.map((c) => c[1])).toEqual([
+      'Batch done: 2 papers.',
+    ]);
+  });
 
   it('runs the held messages at once when a scheduled answer closes the window', async () => {
     await runScheduledTask(async (turn) => {
@@ -939,7 +976,7 @@ describe('the scheduler, started as main() starts it', () => {
 
 /**
  * Runs m1 into a refusal, with m2 piped just before it, then the container's
- * later turns `after` (extra usage, say). Returns while the container is
+ * later turns `after` (usage credits, say). Returns while the container is
  * still running; the function it returns lets the old run finish.
  */
 async function refusedAndStillRunning(
@@ -961,6 +998,7 @@ async function refusedAndStillRunning(
           status: 'success',
           result,
           newSessionId: 'session-new',
+          ...flag(result),
         });
       }
       refused();
@@ -1001,6 +1039,7 @@ describe('input files around a refusal', () => {
         await onOutput?.({
           status: 'success',
           result: LIMIT,
+          isError: true,
           newSessionId: 'session-new',
         });
         // A follow-up arrives while the container winds down on the close
@@ -1034,6 +1073,7 @@ describe('input files around a refusal', () => {
         await onOutput?.({
           status: 'success',
           result: LIMIT,
+          isError: true,
           newSessionId: 'session-new',
         });
         return { status: 'success', result: null, newSessionId: 'session-new' };
@@ -1050,8 +1090,8 @@ describe('input files around a refusal', () => {
   });
 
   it('keeps the file of a follow-up the refusal did not put back', async () => {
-    // A result settles the oldest open prompt, so a background-task nudge
-    // turn can settle a follow-up whose file the runner never drained. The
+    // A result settles the oldest open prompt, so a task notification's turn
+    // can settle a follow-up whose file the runner never drained. The
     // cursor stays past that follow-up, and the file is its only delivery.
     pipesWriteFiles();
     userSays('m1', 'what is section 2 about?', NOW - 60_000);
@@ -1062,11 +1102,12 @@ describe('input files around a refusal', () => {
             status: 'success',
             result,
             newSessionId: 'session-new',
+            ...flag(result),
           });
         const m2 = userSays('m2', 'and section 3?', NOW - 40_000);
         _pipeToActiveContainer(CHAT, channel, [m2]);
         await reply('It describes the method.');
-        await reply('The translation is still running.'); // the nudge turn
+        await reply('The translation is still running.'); // the notification's turn
         const m3 = userSays('m3', 'and the appendix?', NOW - 20_000);
         _pipeToActiveContainer(CHAT, channel, [m3]);
         await reply(LIMIT);
@@ -1124,6 +1165,7 @@ describe('input files around a refusal', () => {
         await onOutput?.({
           status: 'success',
           result: LIMIT,
+          isError: true,
           newSessionId: 'session-new',
         });
         vi.setSystemTime(RESET + 10 * 60_000); // exits after the window
@@ -1337,6 +1379,7 @@ describe('a callback that runs after its run ended', () => {
             onOutput?.({
               status: 'success',
               result: LIMIT,
+              isError: true,
               newSessionId: 'session-new',
             }),
           );
@@ -1415,6 +1458,7 @@ describe('a callback that runs after its run ended', () => {
         await onOutput?.({
           status: 'success',
           result: LIMIT,
+          isError: true,
           newSessionId: 'session-new',
         });
         return {

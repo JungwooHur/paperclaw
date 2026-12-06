@@ -81,14 +81,26 @@ grep -E 'Scheduling retry|retry|Max retries' logs/paperclaw.log | tail -10
 - **No WhatsApp reply at all:** start with the connection and the service, as
   `systemd/README.md` ("WhatsApp watchdog") says, then `store/auth-required` under
   WhatsApp Auth Issues.
-- **The bot answers with an error sentence:** the agent runner forwards every SDK
-  result as `status: 'success'`, including ones with `is_error: true`, so to the
-  host an error looks like a reply. The usage-limit refusal is held and resumed
-  after the reset (docs/SPEC.md, "Usage Limits"); **any other `is_error` result is
-  still sent as the reply**, and an error sentence as the answer means it took this
-  path. `There's an issue with the selected model (...)` means the CLI bundled with
-  the SDK fell back to a default model the token cannot use; the model is pinned
-  through `AGENT_MODEL` (docs/SPEC.md, "Claude Authentication").
+- **The bot answers with an error sentence:** the agent runner forwards every
+  SDK result as `status: 'success'`, one with `is_error: true` flagged
+  `isError`. The usage-limit refusal is held and resumed after the reset
+  (docs/SPEC.md, "Usage Limits"). Any other flagged result is sent as it comes.
+  On a message turn it answers nothing: the container stays open and
+  follow-ups are answered in it. **Once a later message of that container gets
+  an answer that is no error, the failed one is given up**: the user saw the
+  error and moved past it, and nothing retries it. Otherwise, when the
+  container exits (on idle, after `IDLE_TIMEOUT`, unless something closes it
+  sooner; after its background agents) the input goes back once (`Container
+  exited with input no result answered, putting it back for retry`) and is
+  retried in the same session. **The same error sentence again for that
+  message is the retry failing the same way**, which gives the input up
+  (`Input no result answered again after it was put back`) and, on the CLI's
+  exit 1, drops the session. A run whose container never started (`Container
+  agent did not start`: `runContainerAgent` threw) is retried and keeps the
+  session. `There's an issue with the selected model
+  (...)` means the CLI bundled with the SDK fell back to a default model the
+  token cannot use; the model is pinned through `AGENT_MODEL` (docs/SPEC.md,
+  "Claude Authentication").
 
 ```bash
 # Check if messages are being received from WhatsApp

@@ -24,6 +24,7 @@ interface ProbeOutput {
   result: string | null;
   turn: Turn | null;
   attribution?: string;
+  isError?: true;
   subtype: string | null;
 }
 
@@ -35,6 +36,7 @@ function readJson<T>(relative: string): T {
 const fixture = readJson<{
   sdkVersion: string;
   sourceHash: string;
+  offeredTools: string[][];
   outputs: ProbeOutput[];
   runnerNotes: string[];
   reusedUuid?: { events: string[]; modelSaw: string[] };
@@ -44,8 +46,9 @@ const runnerPackage = readJson<{ dependencies: Record<string, string> }>(
   '../package.json',
 );
 
-/** The container whose CLI ran without --replay-user-messages. */
+/** The containers whose CLI ran without --replay-user-messages. */
 const REPLAY_BROKEN = [
+  'long foreground shell call with replay broken',
   'textless result with replay broken',
   'answer after attribution went off',
   'session marker after attribution went off',
@@ -71,6 +74,40 @@ describe('the turn attribution probe', () => {
     );
   });
 
+  it('was offered every tool the runner lists, and no other', () => {
+    // The runner's OFFERED_TOOLS and the MCP server's tools. A listed tool an
+    // SDK bump renames or drops fails here (container/README.md, "Tools").
+    expect(fixture.offeredTools).toEqual([
+      [
+        'Bash',
+        'Edit',
+        'Glob',
+        'Grep',
+        'NotebookEdit',
+        'Read',
+        'SendMessage',
+        'Skill',
+        'Task',
+        'TaskCreate',
+        'TaskGet',
+        'TaskList',
+        'TaskStop',
+        'TaskUpdate',
+        'ToolSearch',
+        'WebFetch',
+        'WebSearch',
+        'Write',
+        'mcp__paperclaw__cancel_task',
+        'mcp__paperclaw__list_tasks',
+        'mcp__paperclaw__pause_task',
+        'mcp__paperclaw__register_group',
+        'mcp__paperclaw__resume_task',
+        'mcp__paperclaw__schedule_task',
+        'mcp__paperclaw__send_message',
+      ],
+    ]);
+  });
+
   it('saw each result answer exactly the inputs its turn took', () => {
     const seen = fixture.outputs
       .filter((o) => !REPLAY_BROKEN.includes(o.case))
@@ -81,6 +118,7 @@ describe('the turn attribution probe', () => {
         turn: o.turn,
         // Present only once attribution is off: on none of these.
         ...('attribution' in o ? { attribution: o.attribution } : {}),
+        ...(o.isError ? { isError: o.isError } : {}),
       }));
     expect(seen).toEqual([
       // The stdin prompt and the file waiting at start-up are one push.
@@ -132,42 +170,55 @@ describe('the turn attribution probe', () => {
         text: false,
         turn: { inputs: ['r-empty'] },
       },
-      // The CLI fails the turn before it yields any message, so it never
-      // acknowledges the input it took: the result names none, and the input
-      // is logged when the query ends (runnerNotes).
+      // A first response with no content at all still acknowledges the
+      // prompt: the turn is a textless success that names its input.
       {
-        case: 'error before any message',
-        subtype: 'error_during_execution',
+        case: 'no content in the first response',
+        subtype: 'success',
         text: false,
-        turn: { inputs: [] },
+        turn: { inputs: ['r-nothing'] },
       },
+      // The turn that dispatched a background agent answers at once, while
+      // the agent runs...
       {
         case: 'background dispatch',
         subtype: 'success',
         text: true,
         turn: { inputs: ['r-bg'] },
       },
-      // The runner's own reminder answers no input.
+      // ...so does a follow-up sent while the agent runs, answered once the
+      // agent finished...
       {
-        case: 'nudge-only',
+        case: 'follow-up while a background task runs',
+        subtype: 'success',
+        text: true,
+        turn: { inputs: ['r-during-bg'] },
+      },
+      // ...and the CLI runs the agent's notification, which came during the
+      // follow-up's turn, as a turn of its own, which replays nothing: no
+      // input, internal, and not taken for broken replay.
+      {
+        case: 'task notification',
         subtype: 'success',
         text: true,
         turn: { inputs: [], internal: true },
       },
-      // A slash command that starts a turn is never acknowledged under its
-      // own uuid: a skill is replayed expanded and a local command's output
-      // replayed, each under the CLI's uuid, and an unknown command replays
-      // nothing. The turn that took it answers it all the same.
+      // A skill or a local command that starts a turn is never acknowledged
+      // under its own uuid: the skill is replayed expanded and the command's
+      // output replayed, each under the CLI's uuid. The turn that took it
+      // answers it all the same. An unknown command goes to the model as
+      // text, acknowledged like any input.
       {
         case: 'slash command: skill',
         subtype: 'success',
         text: true,
         turn: { inputs: ['r-skill'] },
       },
+      // Its output is the result's text.
       {
         case: 'slash command: local',
         subtype: 'success',
-        text: false,
+        text: true,
         turn: { inputs: ['r-cost'] },
       },
       {
@@ -198,55 +249,34 @@ describe('the turn attribution probe', () => {
         text: true,
         turn: { inputs: ['r-after-slash'] },
       },
+      // A background agent finished during a host turn, and a bare command
+      // landed behind its notification. The CLI runs the notification first,
+      // and that turn start is counted as the command's, the oldest push; the
+      // turn replayed nothing after a notification, so the command waits for
+      // the next turn, which answers it.
       {
-        case: 'team created',
+        case: 'background agent dispatched, before an unknown command',
         subtype: 'success',
         text: true,
-        turn: { inputs: ['r-team'] },
+        turn: { inputs: ['r-agent-2'] },
       },
-      // A team member's message starts a lead turn the CLI queued itself,
-      // replayed under its own uuid: no input, and marked internal.
       {
-        case: 'agent-team message',
+        case: 'turn running when a notification and an unknown command came',
+        subtype: 'success',
+        text: true,
+        turn: { inputs: ['r-note-slow-2'] },
+      },
+      {
+        case: 'notification turn ahead of an unknown command',
         subtype: 'success',
         text: true,
         turn: { inputs: [], internal: true },
       },
       {
-        case: 'follow-up after the team message',
+        case: 'unknown command behind a notification turn',
         subtype: 'success',
         text: true,
-        turn: { inputs: ['r-after-team'] },
-      },
-      // A member's message reached the lead during a host turn, and a bare
-      // command landed behind it. The CLI runs the team message first, and
-      // that turn start is counted as the command's, the oldest push; the
-      // turn replayed only the team message, so the command waits for the
-      // next turn, which answers it.
-      {
-        case: 'team created, before an unknown command',
-        subtype: 'success',
-        text: true,
-        turn: { inputs: ['r-team-2'] },
-      },
-      {
-        case: 'turn running when a team message and an unknown command came',
-        subtype: 'success',
-        text: true,
-        turn: { inputs: ['r-team-slow-2'] },
-      },
-      {
-        case: 'team message ahead of an unknown command',
-        subtype: 'success',
-        text: true,
-        turn: { inputs: [], internal: true },
-      },
-      // It replays nothing, and is not taken for broken replay.
-      {
-        case: 'unknown command behind a team message',
-        subtype: 'success',
-        text: true,
-        turn: { inputs: ['r-unknown-behind-team'] },
+        turn: { inputs: ['r-unknown-behind-note'] },
       },
       {
         case: 'follow-up after the unknown command',
@@ -255,29 +285,29 @@ describe('the turn attribution probe', () => {
         turn: { inputs: ['r-after-unknown'] },
       },
       {
-        case: 'team created, before a skill',
+        case: 'background agent dispatched, before a skill',
         subtype: 'success',
         text: true,
-        turn: { inputs: ['r-team-3'] },
+        turn: { inputs: ['r-agent-3'] },
       },
       {
-        case: 'turn running when a team message and a skill came',
+        case: 'turn running when a notification and a skill came',
         subtype: 'success',
         text: true,
-        turn: { inputs: ['r-team-slow-3'] },
+        turn: { inputs: ['r-note-slow-3'] },
       },
       {
-        case: 'team message ahead of a skill',
+        case: 'notification turn ahead of a skill',
         subtype: 'success',
         text: true,
         turn: { inputs: [], internal: true },
       },
       // The host sent it, so it is not internal.
       {
-        case: 'skill behind a team message',
+        case: 'skill behind a notification turn',
         subtype: 'success',
         text: true,
-        turn: { inputs: ['r-skill-behind-team'] },
+        turn: { inputs: ['r-skill-behind-note'] },
       },
       {
         case: 'follow-up after the skill',
@@ -292,6 +322,7 @@ describe('the turn attribution probe', () => {
         subtype: 'error_max_turns',
         text: false,
         turn: { inputs: [] },
+        isError: true,
       },
       // ...and neither does the next success: it answers its own input only
       // (the CLI did not send the failed prompt again, below). The host never
@@ -303,13 +334,16 @@ describe('the turn attribution probe', () => {
         text: true,
         turn: { inputs: ['r-after-fail'] },
       },
-      // The same in a message container, on a stream that broke after a
-      // tool call: the turn's prompt is left unanswered...
+      // A message container's stream that broke after a tool call, and again
+      // on the retry, ends in a success flagged is_error, with the API error
+      // as its text: it names the input its turn took, which the host leaves
+      // unanswered (docs/SPEC.md, "Usage Limits").
       {
         case: 'stream broke after its acknowledgement',
-        subtype: 'error_during_execution',
-        text: false,
-        turn: { inputs: [] },
+        subtype: 'success',
+        text: true,
+        turn: { inputs: ['r-broken'] },
+        isError: true,
       },
       {
         case: 'follow-up after a broken stream',
@@ -317,15 +351,51 @@ describe('the turn attribution probe', () => {
         text: true,
         turn: { inputs: ['r-after-broken'] },
       },
-      // ...even by a command that made no API call, which answers itself.
+      // A command that made no API call answers itself.
       {
         case: 'slash command after a broken stream',
         subtype: 'success',
-        text: false,
+        text: true,
         turn: { inputs: ['r-cost-after-broken'] },
       },
-      // A usage-limit refusal is a result like any other: it answers the
-      // input its turn took, which the host then holds for the reset.
+      // The task list tools ran in an attributed turn.
+      {
+        case: 'task list tools',
+        subtype: 'success',
+        text: true,
+        turn: { inputs: ['r-task-tools'] },
+      },
+      // A shell call long enough to be reported as a foreground task, whose
+      // notification came inside the turn: each turn answers its own input.
+      {
+        case: 'long foreground shell call',
+        subtype: 'success',
+        text: true,
+        turn: { inputs: ['r-long-bash'] },
+      },
+      {
+        case: 'second long foreground shell call',
+        subtype: 'success',
+        text: true,
+        turn: { inputs: ['r-long-bash-2'] },
+      },
+      // Input closed while a background agent ran: the CLI waited for it,
+      // and its notification's turn still ran, as one no input started.
+      {
+        case: 'background dispatch, then its input closes',
+        subtype: 'success',
+        text: true,
+        turn: { inputs: ['r-bg-close'] },
+      },
+      {
+        case: 'task notification after its input closed',
+        subtype: 'success',
+        text: true,
+        turn: { inputs: [], internal: true },
+      },
+      // A usage-limit refusal is an error result like the broken stream's:
+      // it names the input its turn took, which the host then holds for the
+      // reset.
       {
         case: 'answer before a refusal',
         subtype: 'success',
@@ -337,6 +407,7 @@ describe('the turn attribution probe', () => {
         subtype: 'success',
         text: true,
         turn: { inputs: ['r-refused'] },
+        isError: true,
       },
       // Told to close, the CLI exits 1 after the refusal.
       {
@@ -363,7 +434,7 @@ describe('the turn attribution probe', () => {
     const answer = (name: string) =>
       fixture.outputs.find((o) => o.case === name)?.result;
     expect(answer('usage-limit refusal')).toMatch(
-      /^You've hit your limit · resets /,
+      /^You've hit your 5-hour limit · resets /,
     );
     expect(answer('resumed after a refusal')).toBe(
       'ANSWER PROBE-RESENT after: user PROBE-BEFORELIMIT, ' +
@@ -374,10 +445,9 @@ describe('the turn attribution probe', () => {
   it('saw the CLI keep the prompt of a failed turn where it was, not send it again', () => {
     // Each follow-up answers with the history its request carried. The
     // failed turn's prompt is in it once, where that turn left it: the CLI
-    // did not send it to the model again, so no later turn answers it. After
-    // maxTurns the follow-up shares a message with the last tool's result;
-    // after the broken stream the CLI closed the turn with a message of its
-    // own.
+    // did not send it to the model again, so no later turn answers it. The
+    // follow-up shares a message with the last tool's result, and the broken
+    // stream's error never reaches the model.
     const answer = (name: string) =>
       fixture.outputs.find((o) => o.case === name)?.result;
     expect(answer('success after a failed turn')).toBe(
@@ -387,13 +457,12 @@ describe('the turn attribution probe', () => {
     );
     expect(answer('follow-up after a broken stream')).toBe(
       'ANSWER PROBE-AFTERBROKEN after: user PROBE-BROKEN, ' +
-        'assistant tool_use, user tool_result, assistant (no content), ' +
-        'user PROBE-AFTERBROKEN',
+        'assistant tool_use, user tool_result+PROBE-AFTERBROKEN',
     );
   });
 
   it('saw every output say attribution is off from the one the guard tripped on', () => {
-    // The CLI ran through a `node` that drops --replay-user-messages, so it
+    // The CLI ran through a wrapper that drops --replay-user-messages, so it
     // acknowledged nothing. The guard trips on the first result, a textless
     // one that has no `turn` either way, so only the field tells it from the
     // session marker of a container whose attribution is on. Every output
@@ -412,6 +481,15 @@ describe('the turn attribution probe', () => {
       }));
     const off = { turn: null, attribution: 'off' };
     expect(seen).toEqual([
+      // A foreground task's notification excused no result: the guard
+      // tripped on the first.
+      {
+        case: 'long foreground shell call with replay broken',
+        status: 'success',
+        subtype: 'success',
+        text: true,
+        ...off,
+      },
       {
         case: 'textless result with replay broken',
         status: 'success',
@@ -450,48 +528,51 @@ describe('the turn attribution probe', () => {
     ]);
   });
 
-  it('saw the CLI run the bare commands as commands and the team turn itself', () => {
+  it('saw the CLI run the bare commands as commands and the notification turns itself', () => {
     // The fake API answers these turns by what reached the model, so a CLI
-    // that took a command as plain text, or folded the team member's message
-    // into another turn, fails here.
+    // that took a skill as plain text, or folded a task notification into
+    // another turn, fails here.
     const answer = (name: string) =>
       fixture.outputs.find((o) => o.case === name)?.result;
     // Only an expanded skill carries the skill's body.
     expect(answer('slash command: skill')).toBe('ANSWER skill body');
-    expect(answer('slash command: unknown')).toBe(
-      'Unknown skill: nonexistent-cmd',
+    // An unknown command reaches the model as the text it is.
+    expect(answer('slash command: unknown')).toBe('ANSWER PROBE-UNKNOWN');
+    expect(answer('slash command as its own turn')).toBe('ANSWER PROBE-LATE');
+    expect(answer('task notification')).toBe('ANSWER task notification');
+    expect(answer('task notification after its input closed')).toBe(
+      'ANSWER task notification',
     );
-    expect(answer('slash command as its own turn')).toBe(
-      'Unknown skill: nonexistent-cmd',
-    );
-    expect(answer('agent-team message')).toBe('ANSWER team message');
-    // The member's message did come first, and each command after it.
+    // Every task list tool call succeeded.
+    expect(answer('task list tools')).toBe('ANSWER task tools, failed: 0');
+    // The notification did come first, and each command after it.
     for (const command of ['an unknown command', 'a skill']) {
       expect(
-        answer(`turn running when a team message and ${command} came`),
-      ).toBe('ANSWER PROBE-TEAMSLOW');
-      expect(answer(`team message ahead of ${command}`)).toBe(
-        'ANSWER team message',
+        answer(`turn running when a notification and ${command} came`),
+      ).toBe('ANSWER PROBE-NOTESLOW');
+      expect(answer(`notification turn ahead of ${command}`)).toBe(
+        'ANSWER task notification',
       );
     }
-    expect(answer('unknown command behind a team message')).toBe(
-      'Unknown skill: nonexistent-cmd',
+    expect(answer('unknown command behind a notification turn')).toBe(
+      'ANSWER PROBE-BEHINDNOTE',
     );
-    expect(answer('skill behind a team message')).toBe('ANSWER skill body');
+    expect(answer('skill behind a notification turn')).toBe(
+      'ANSWER skill body',
+    );
   });
 
-  it('turned attribution off only where replay was broken, and logged the unacknowledged and failed inputs as unanswered', () => {
+  it('turned attribution off only where replay was broken, and logged the failed input as unanswered', () => {
     expect(fixture.runnerNotes).toEqual([
-      'Input no result answered: ["r-nothing"] (never acknowledged)',
       'Input no result answered: ["r-max-turns"] (its turn failed)',
-      'Input no result answered: ["r-broken"] (its turn failed)',
+      'Turn attribution off for this container: a success result followed no replayed input, so replay is not working',
       'Turn attribution off for this container: a success result followed no replayed input, so replay is not working',
     ]);
   });
 
   it('read the shutdown prompt the CLI injects as a team prompt', () => {
     // No case here makes the CLI send it, so the probe reads it out of the
-    // bundle, as the constant passed at its injection site. A
+    // CLI's code, as the constant queued at its injection site. A
     // reworded one fails here: unrecognised, a shutdown turn run ahead of a
     // queued command would be taken for that command's turn.
     expect(fixture.cliShutdownPrompt).toEqual(expect.any(String));

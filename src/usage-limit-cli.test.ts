@@ -1,23 +1,19 @@
 /**
- * Ties the usage-limit classifier to the CLI that actually writes the refusal
- * and the error messages it returns in place of an answer.
+ * Ties the usage-limit classifier to the CLI that actually writes the refusal.
  *
- * Both come from the CLI bundled with the agent SDK the container pins, read
- * out of its code by scripts/extract-usage-limit-sentences.ts. The pin is
- * exact and must match the version they were read from, so an SDK bump fails
- * here until they are read again from the new bundle — and a reworded refusal
- * then fails the classifier check instead of going out to WhatsApp as a reply.
+ * The refusals come from the CLI bundled with the agent SDK the container
+ * pins, read out of its code by scripts/extract-usage-limit-sentences.ts. The
+ * pin is exact and must match the version they were read from, so an SDK bump
+ * fails here until they are read again from the new CLI — and a reworded
+ * refusal then fails the classifier check instead of going out to WhatsApp as
+ * a reply.
  */
 import fs from 'fs';
 import { fileURLToPath } from 'url';
 
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 
-import {
-  classifyUsageLimit,
-  isAgentAnswer,
-  isUsageLimit,
-} from './usage-limit.js';
+import { classifyUsageLimit, isUsageLimit } from './usage-limit.js';
 
 const SDK = '@anthropic-ai/claude-agent-sdk';
 const HOUR = 60 * 60 * 1000;
@@ -26,8 +22,6 @@ interface Sentences {
   sdkVersion: string;
   zone: string;
   sentences: { text: string; now: string; resetsAt: string | null }[];
-  /** Templates: {message} and {value} are the parts the CLI fills in. */
-  errors: string[];
 }
 
 function readJson<T>(relative: string): T {
@@ -56,7 +50,7 @@ describe('the CLI the container runs', () => {
   });
 
   it('is the one the refusal sentences were read from', () => {
-    // On an SDK bump: npx tsx scripts/extract-usage-limit-sentences.ts <cli.js>
+    // On an SDK bump: npx tsx scripts/extract-usage-limit-sentences.ts <claude>
     expect(fixture.sdkVersion).toBe(pin);
   });
 });
@@ -86,101 +80,5 @@ describe('every refusal sentence that CLI can write', () => {
         expect(limit?.resetsAt.toISOString(), text).toBe(resetsAt);
       }
     }
-  });
-});
-
-/**
- * An error template filled in the way the CLI fills it in. A part that opens
- * the template is a count ("3 images exceed the API limit …").
- */
-function filledIn(template: string): string {
-  return template
-    .replace(/^\{(?:message|value)\}/, '3')
-    .replaceAll(
-      '{message}',
-      '401 {"type":"error","error":{"type":"authentication_error","message":"Invalid bearer token"}}',
-    )
-    .replaceAll('{value}', '6.2 MB');
-}
-
-/** The same template with nothing to fill in: an Error with no message. */
-function filledInEmpty(template: string): string {
-  return template.replaceAll('{message}', '').replaceAll('{value}', '');
-}
-
-describe('every error message that CLI can write as a result', () => {
-  it('is read out of it whole, with the parts it fills in marked', () => {
-    expect(fixture.errors.length).toBeGreaterThan(0);
-    expect(fixture.errors.some((t) => /\{(?:message|value)\}/.test(t))).toBe(
-      true,
-    );
-    expect(fixture.errors.some((t) => !/\{(?:message|value)\}/.test(t))).toBe(
-      true,
-    );
-  });
-
-  it('is not taken for an answer', () => {
-    for (const template of fixture.errors) {
-      for (const text of [filledIn(template), filledInEmpty(template)]) {
-        expect(isAgentAnswer(text), text).toBe(false);
-      }
-    }
-  });
-
-  it('is only the whole sentence: an answer may start with its words', () => {
-    // Every text after "API Error: " is the CLI's, and so is whatever follows
-    // a template's last filled-in part. Any other sentence ends where the
-    // CLI ends it, so more text after it is the agent's.
-    for (const template of fixture.errors) {
-      if (template.startsWith('API Error: ')) continue;
-      if (/\{(?:message|value)\}$/.test(template)) continue;
-      const text = `${filledIn(template)} I used the PDF instead: section 3 is uploaded.`;
-      expect(isAgentAnswer(text), text).toBe(true);
-    }
-    for (const text of [
-      'Request timed out on arXiv twice, so I used the PDF instead. Summary: the method trains in two stages.',
-      'Not logged in to Notion from this container; the summary is below.',
-    ]) {
-      expect(isAgentAnswer(text), text).toBe(true);
-    }
-  });
-
-  it('is only the whole sentence: an answer may end by quoting it', () => {
-    for (const template of fixture.errors) {
-      for (const preamble of [
-        'Note:',
-        'Section 3 is uploaded. The figures failed:',
-        '그림 업로드 중 오류가 났습니다:\n-',
-      ]) {
-        const text = `${preamble} ${filledIn(template)}`;
-        expect(isAgentAnswer(text), text).toBe(true);
-      }
-    }
-  });
-});
-
-describe('the "API Error:" head', () => {
-  afterEach(() => {
-    vi.doUnmock('./usage-limit-cli-sentences.json');
-    vi.resetModules();
-  });
-
-  it('keeps an error from passing for an answer without the bundle templates', async () => {
-    // Today the bundle's "API Error: {message}" covers every text the head
-    // does. A bundle that drops it leaves the head as the guard, so the head
-    // is checked here on its own.
-    vi.resetModules();
-    vi.doMock('./usage-limit-cli-sentences.json', () => ({
-      default: { ...fixture, errors: [] },
-    }));
-    const { isAgentAnswer: headOnly } = await import('./usage-limit.js');
-    for (const text of [
-      'API Error: 529 {"type":"error","error":{"type":"overloaded_error"}}',
-      'API Error: ',
-      'API Error:',
-    ]) {
-      expect(headOnly(text), text).toBe(false);
-    }
-    expect(headOnly('It describes the method.')).toBe(true);
   });
 });

@@ -2,6 +2,8 @@
 
 Findings from reverse-engineering `@anthropic-ai/claude-agent-sdk` v0.2.29–0.2.34 to understand how `query()` works, why agent teams subagents were being killed, and how to fix it. Supplemented with official SDK reference docs.
 
+The minified names, line numbers and `cli.js` below are those releases'. The pinned SDK (0.3.337, CLI 2.1.337) spawns a per-platform native binary instead (`@anthropic-ai/claude-agent-sdk-<platform>/claude`), a Bun executable that embeds the CLI as code-split JavaScript modules; `container/agent-runner/test/probe/cli-modules.mjs` reads them out. On that CLI a background agent's or team member's notification runs as a turn of its own, and a result whose turn ended on an API error is a `success` with `is_error: true` (docs/SPEC.md, "Turn Attribution" and "Usage Limits").
+
 ## Architecture
 
 ```
