@@ -365,6 +365,19 @@ describe('container-runner agent model', () => {
     const image = args.indexOf('paperclaw-agent:latest');
     expect(args.lastIndexOf('-e')).toBeLessThan(image);
   });
+
+  it('lifts the CLI ceiling on waiting for background tasks after input closes', async () => {
+    const resultPromise = runContainerAgent(testGroup, testInput, () => {});
+    fakeProc.emit('close', 0);
+    await vi.advanceTimersByTimeAsync(10);
+    await resultPromise;
+
+    const args = vi.mocked(spawn).mock.calls[0][1] as string[];
+    const envs = args.filter((_, i) => args[i - 1] === '-e');
+    expect(envs).toContain('CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0');
+    const image = args.indexOf('paperclaw-agent:latest');
+    expect(args.lastIndexOf('-e')).toBeLessThan(image);
+  });
 });
 
 describe('container-runner agent-runner copy', () => {

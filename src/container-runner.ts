@@ -355,6 +355,10 @@ function buildContainerArgs(
     args.push('-e', `ANTHROPIC_DEFAULT_${alias}_MODEL=${model}`);
   }
 
+  // How long the CLI waits for background tasks after the last turn once its
+  // input has closed, in ms; 0 is no ceiling (docs/SPEC.md, "Closing a Run").
+  args.push('-e', 'CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0');
+
   // Run as host user so bind-mounted files are accessible.
   // Skip when running as root (uid 0), as the container's node user (uid 1000),
   // or when getuid is unavailable (native Windows without WSL).
