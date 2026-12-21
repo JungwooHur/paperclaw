@@ -27,6 +27,7 @@ import { query, HookCallback, PreCompactHookInput } from '@anthropic-ai/claude-a
 import { fileURLToPath } from 'url';
 
 import { SECRET_ENV_VARS, sanitizeBashHook } from './bash-hook.js';
+import { ClosingText } from './closing-text.js';
 import {
   type AttributionOff,
   ipcInputId,
@@ -405,6 +406,7 @@ async function runQuery(
 ): Promise<{ newSessionId?: string; lastAssistantUuid?: string; closedDuringQuery: boolean }> {
   const stream = new MessageStream();
   stream.push(prompt, attribution.push(prompt, promptIds));
+  const closingText = new ClosingText(log);
 
   // Poll IPC for follow-up messages and _close sentinel during the query
   let ipcPolling = true;
@@ -495,6 +497,7 @@ async function runQuery(
       ...(containerInput.isScheduledTask ? { maxTurns: 50 } : {}),
     }
   })) {
+    closingText.see(message);
     // An echoed push is an acknowledgement, not conversation: it is recorded
     // and kept out of the counts and the log below. So is a message the CLI
     // replays under its own uuid (an expanded slash command, an agent-team
@@ -539,8 +542,8 @@ async function runQuery(
 
     if (message.type === 'result') {
       resultCount++;
-      const textResult = 'result' in message ? message.result : null;
       const turn = attribution.result(message.subtype);
+      const textResult = closingText.result('result' in message ? message.result : null, message.is_error, turn !== undefined);
       log(`Result #${resultCount}: subtype=${message.subtype}${message.is_error ? ' is_error' : ''}${turn ? ` inputs=${JSON.stringify(turn.inputs)}${turn.internal ? ' +internal' : ''}` : ''}${textResult ? ` text=${textResult.slice(0, 200)}` : ''}`);
       writeOutput({
         status: 'success',
