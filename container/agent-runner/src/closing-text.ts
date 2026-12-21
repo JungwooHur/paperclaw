@@ -1,10 +1,11 @@
 /**
  * Closing text: the text of a non-error result whose turn's main agent (no
  * `parent_tool_use_id`) took a successful send_message call as its last
- * action. Any of these after that call means the turn did not end on it:
- * another main-agent tool call, an error tool result for the call, a replayed
- * input (one merged into the turn), a task notification. Each result ends a
- * turn.
+ * action, in a turn the runner attributed (its result carries a `turn`). Any
+ * of these after that call means the turn did not end on it: another
+ * main-agent tool call, the result of a call made alongside it, an error tool
+ * result for any send_message, a replayed input (one merged into the turn), a
+ * task notification. Each result ends a turn.
  *
  * The runner writes closing text wrapped in `<internal>`: the host logs it and
  * counts it as an answer, and keeps it out of the chat (src/router.ts
@@ -52,6 +53,8 @@ export class ClosingText {
    * without error.
    */
   private sent: { id: unknown; ok: boolean } | undefined;
+  /** The tool_use ids of the turn's main-agent send_message calls. */
+  private sends = new Set<unknown>();
 
   constructor(private readonly log: (message: string) => void = () => {}) {}
 
@@ -68,31 +71,40 @@ export class ClosingText {
     if (message.parent_tool_use_id) return;
     for (const block of blocks(message)) {
       if (message.type === 'assistant' && block.type === 'tool_use') {
+        if (block.name === SEND_MESSAGE) this.sends.add(block.id);
         this.sent =
           block.name === SEND_MESSAGE ? { id: block.id, ok: false } : undefined;
       } else if (
         message.type === 'user' &&
         block.type === 'tool_result' &&
-        this.sent !== undefined &&
-        block.tool_use_id === this.sent.id
+        this.sent !== undefined
       ) {
-        this.sent =
-          block.is_error === true ? undefined : { ...this.sent, ok: true };
+        if (!this.sends.has(block.tool_use_id) || block.is_error === true) {
+          this.sent = undefined;
+        } else if (block.tool_use_id === this.sent.id) {
+          this.sent = { ...this.sent, ok: true };
+        }
       }
     }
   }
 
   /**
    * A result's text as the runner writes it: wrapped in `<internal>`, its own
-   * tags taken out, when the turn ended on a successful send_message and the
-   * text shows anything; else unchanged. Ends the turn.
+   * tags taken out, when the attributed turn ended on a successful
+   * send_message and the text shows anything; else unchanged. Ends the turn.
    */
-  result(text: string | null, isError: boolean): string | null {
+  result(
+    text: string | null,
+    isError: boolean,
+    attributed: boolean,
+  ): string | null {
     const ended = this.sent?.ok === true;
     this.sent = undefined;
+    this.sends.clear();
     if (
       !ended ||
       isError ||
+      !attributed ||
       !text ||
       text.replace(INTERNAL_BLOCK, '').trim() === ''
     ) {

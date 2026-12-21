@@ -89,10 +89,11 @@ function closingOf(
   result: string | null,
   isError = false,
   log: (message: string) => void = () => {},
+  attributed = true,
 ): string | null {
   const closing = new ClosingText(log);
   for (const message of stream) closing.see(message);
-  return closing.result(result, isError);
+  return closing.result(result, isError, attributed);
 }
 
 describe('closing text after send_message', () => {
@@ -110,21 +111,25 @@ describe('closing text after send_message', () => {
     expect(log.mock.calls[0][0]).toContain('I sent the summary.');
   });
 
-  it('is withheld when send_message was the last of parallel calls', () => {
-    const out = closingOf(
-      [
-        init,
-        replay,
-        call([
-          ['Bash', 'toolu_bash'],
-          [SEND_MESSAGE, 'toolu_send'],
-        ]),
-        toolResult('toolu_bash'),
-        toolResult('toolu_send'),
-      ],
-      'Done.',
-    );
-    expect(out).toBe('<internal>Done.</internal>');
+  it('is withheld when the turn ended on parallel send_message calls', () => {
+    for (const results of [
+      ['toolu_send_a', 'toolu_send_b'],
+      ['toolu_send_b', 'toolu_send_a'],
+    ]) {
+      const out = closingOf(
+        [
+          init,
+          replay,
+          call([
+            [SEND_MESSAGE, 'toolu_send_a'],
+            [SEND_MESSAGE, 'toolu_send_b'],
+          ]),
+          ...results.map((id) => toolResult(id)),
+        ],
+        'Done.',
+      );
+      expect(out, results.join()).toBe('<internal>Done.</internal>');
+    }
   });
 
   it.each<[string, StreamMessage[]]>([
@@ -145,6 +150,23 @@ describe('closing text after send_message', () => {
         toolResult('toolu_bash'),
       ],
     ],
+    ...(
+      [
+        ['toolu_bash', 'toolu_send'],
+        ['toolu_send', 'toolu_bash'],
+      ] as const
+    ).map((results): [string, StreamMessage[]] => [
+      `the result of an earlier call in the same message (${results.join(' first, ')})`,
+      [
+        init,
+        replay,
+        call([
+          ['Bash', 'toolu_bash'],
+          [SEND_MESSAGE, 'toolu_send'],
+        ]),
+        ...results.map((id) => toolResult(id)),
+      ],
+    ]),
     ['an input merged into the turn', [...SENT, replay]],
     ['a task notification', [...SENT, notification]],
   ])('is kept after %s', (_case, stream) => {
@@ -167,6 +189,39 @@ describe('closing text after send_message', () => {
       'Here it is instead.',
     );
     expect(out).toBe('Here it is instead.');
+  });
+
+  it('is kept when one of parallel send_message calls failed', () => {
+    for (const [a, b] of [
+      [toolResult('toolu_send_a', true), toolResult('toolu_send_b')],
+      [toolResult('toolu_send_b'), toolResult('toolu_send_a', true)],
+    ]) {
+      const out = closingOf(
+        [
+          init,
+          replay,
+          call([
+            [SEND_MESSAGE, 'toolu_send_a'],
+            [SEND_MESSAGE, 'toolu_send_b'],
+          ]),
+          a,
+          b,
+          text('Here it is instead.'),
+        ],
+        'Here it is instead.',
+      );
+      expect(out).toBe('Here it is instead.');
+    }
+  });
+
+  it('is kept when the runner did not attribute the turn', () => {
+    // Attribution off: the result carries no `turn`, and merged inputs are
+    // not seen.
+    const log = vi.fn();
+    expect(
+      closingOf([...SENT, text('Answer.')], 'Answer.', false, log, false),
+    ).toBe('Answer.');
+    expect(log).not.toHaveBeenCalled();
   });
 
   it('is kept when the turn called no send_message', () => {
@@ -242,8 +297,10 @@ describe('closing text after send_message', () => {
   it('decides each turn on its own', () => {
     const closing = new ClosingText();
     for (const message of [...SENT, text('Sent.')]) closing.see(message);
-    expect(closing.result('Sent.', false)).toBe('<internal>Sent.</internal>');
+    expect(closing.result('Sent.', false, true)).toBe(
+      '<internal>Sent.</internal>',
+    );
     for (const message of [init, replay, text('Answer.')]) closing.see(message);
-    expect(closing.result('Answer.', false)).toBe('Answer.');
+    expect(closing.result('Answer.', false, true)).toBe('Answer.');
   });
 });

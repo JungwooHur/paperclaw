@@ -542,8 +542,8 @@ async function runQuery(
 
     if (message.type === 'result') {
       resultCount++;
-      const textResult = closingText.result('result' in message ? message.result : null, message.is_error);
       const turn = attribution.result(message.subtype);
+      const textResult = closingText.result('result' in message ? message.result : null, message.is_error, turn !== undefined);
       log(`Result #${resultCount}: subtype=${message.subtype}${message.is_error ? ' is_error' : ''}${turn ? ` inputs=${JSON.stringify(turn.inputs)}${turn.internal ? ' +internal' : ''}` : ''}${textResult ? ` text=${textResult.slice(0, 200)}` : ''}`);
       writeOutput({
         status: 'success',
