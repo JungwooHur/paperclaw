@@ -1,6 +1,6 @@
 {
   "sdkVersion": "0.3.337",
-  "sourceHash": "641af3d3f764f8724ac4f4e1b1096d19f42ba145b7c6ceee5e2e6e301f29b4be",
+  "sourceHash": "174a9b3bc0b8ddade2e82d2936b732863f4ee92b6864dd44cc58d6b38e4e6c33",
   "offeredTools": [
     [
       "Bash",
@@ -417,6 +417,29 @@
       "subtype": "success"
     },
     {
+      "case": "closing text after send_message",
+      "status": "success",
+      "result": "<internal>ANSWER after send_message</internal>",
+      "turn": {
+        "inputs": [
+          "r-send"
+        ]
+      },
+      "subtype": "success"
+    },
+    {
+      "case": "closing text after send_message and a merged follow-up",
+      "status": "success",
+      "result": "ANSWER after send_message PROBE-SENDMERGED",
+      "turn": {
+        "inputs": [
+          "r-send-merge",
+          "r-send-merged"
+        ]
+      },
+      "subtype": "success"
+    },
+    {
       "case": "background dispatch, then its input closes",
       "status": "success",
       "result": "ANSWER after-tool",
@@ -451,7 +474,7 @@
     {
       "case": "usage-limit refusal",
       "status": "success",
-      "result": "You've hit your 5-hour limit · resets 4:54pm (UTC)",
+      "result": "You've hit your 5-hour limit · resets 8:19am (UTC)",
       "turn": {
         "inputs": [
           "r-refused"
@@ -529,6 +552,7 @@
   ],
   "runnerNotes": [
     "Input no result answered: [\"r-max-turns\"] (its turn failed)",
+    "Closing text withheld, the turn ended on send_message: ANSWER after send_message",
     "Turn attribution off for this container: a success result followed no replayed input, so replay is not working",
     "Turn attribution off for this container: a success result followed no replayed input, so replay is not working"
   ],
@@ -548,5 +572,24 @@
       "PROBE-FRESH"
     ]
   },
+  "sendMessageOrder": [
+    [
+      "system/init",
+      "replay PROBE-SENDTEXT",
+      "assistant tool_use mcp__paperclaw__send_message",
+      "user tool_result",
+      "assistant text",
+      "result success"
+    ],
+    [
+      "system/init",
+      "replay PROBE-SENDMERGE",
+      "assistant tool_use mcp__paperclaw__send_message",
+      "user tool_result",
+      "replay PROBE-SENDMERGED",
+      "assistant text",
+      "result success"
+    ]
+  ],
   "cliShutdownPrompt": "<system-reminder>\nYou are running in non-interactive mode and cannot return a response to the user until your team is shut down.\n\nYou MUST shut down your team before preparing your final response:\n1. Use requestShutdown to ask each team member to shut down gracefully\n2. Wait for shutdown approvals\n3. Use the cleanup operation to clean up the team\n4. Only then provide your final response to the user\n\nThe user cannot receive your response until the team is completely shut down.\n</system-reminder>\n\nShut down your team and prepare your final response for the user."
 }

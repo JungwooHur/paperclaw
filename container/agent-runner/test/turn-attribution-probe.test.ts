@@ -40,6 +40,7 @@ const fixture = readJson<{
   outputs: ProbeOutput[];
   runnerNotes: string[];
   reusedUuid?: { events: string[]; modelSaw: string[] };
+  sendMessageOrder?: string[][];
   cliShutdownPrompt?: string | null;
 }>('./turn-attribution-probe.json');
 const runnerPackage = readJson<{ dependencies: Record<string, string> }>(
@@ -379,6 +380,19 @@ describe('the turn attribution probe', () => {
         text: true,
         turn: { inputs: ['r-long-bash-2'] },
       },
+      // A withheld closing text is still the turn's answer.
+      {
+        case: 'closing text after send_message',
+        subtype: 'success',
+        text: true,
+        turn: { inputs: ['r-send'] },
+      },
+      {
+        case: 'closing text after send_message and a merged follow-up',
+        subtype: 'success',
+        text: true,
+        turn: { inputs: ['r-send-merge', 'r-send-merged'] },
+      },
       // Input closed while a background agent ran: the CLI waited for it,
       // and its notification's turn still ran, as one no input started.
       {
@@ -562,9 +576,48 @@ describe('the turn attribution probe', () => {
     );
   });
 
-  it('turned attribution off only where replay was broken, and logged the failed input as unanswered', () => {
+  it('withheld the closing text of a turn that ended on send_message, and kept it after a merged follow-up', () => {
+    const answer = (name: string) =>
+      fixture.outputs.find((o) => o.case === name)?.result;
+    expect(answer('closing text after send_message')).toBe(
+      '<internal>ANSWER after send_message</internal>',
+    );
+    // The model saw the follow-up after the call, and its text answers it.
+    expect(
+      answer('closing text after send_message and a merged follow-up'),
+    ).toBe('ANSWER after send_message PROBE-SENDMERGED');
+  });
+
+  it('saw the CLI yield a send_message turn in the order the closing-text rule reads', () => {
+    // The CLI driven directly with the runner's MCP server: per turn, the
+    // stream messages the rule reads, one per content block.
+    const call = 'assistant tool_use mcp__paperclaw__send_message';
+    expect(fixture.sendMessageOrder).toEqual([
+      [
+        'system/init',
+        'replay PROBE-SENDTEXT',
+        call,
+        'user tool_result',
+        'assistant text',
+        'result success',
+      ],
+      // The merged follow-up's replay follows the call's result.
+      [
+        'system/init',
+        'replay PROBE-SENDMERGE',
+        call,
+        'user tool_result',
+        'replay PROBE-SENDMERGED',
+        'assistant text',
+        'result success',
+      ],
+    ]);
+  });
+
+  it('turned attribution off only where replay was broken, and logged the failed input as unanswered and the withheld closing text', () => {
     expect(fixture.runnerNotes).toEqual([
       'Input no result answered: ["r-max-turns"] (its turn failed)',
+      'Closing text withheld, the turn ended on send_message: ANSWER after send_message',
       'Turn attribution off for this container: a success result followed no replayed input, so replay is not working',
       'Turn attribution off for this container: a success result followed no replayed input, so replay is not working',
     ]);

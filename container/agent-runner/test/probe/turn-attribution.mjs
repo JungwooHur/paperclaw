@@ -19,11 +19,14 @@
 // so replay is broken there, with no switch in the runner. The runner's log gives the tools the CLI offered it. Two
 // containers show what a usage-limit refusal leaves in the session: the first
 // is refused, and the second resumes the session the host keeps, with the
-// refused message sent again. One more case drives the SDK directly, as the
-// runner never reuses a uuid: what the CLI does with a push under a uuid it has
-// already seen. Last, it reads out of the CLI's code the prompt the CLI injects
-// when its input closes while teammates are up, which no case here makes it
-// send.
+// refused message sent again. A container's turn calls send_message, then ends
+// with text, and in its next turn a follow-up lands while the API call that
+// returns the send_message runs. Two more cases drive the SDK directly: what
+// the CLI does with a push under a uuid it has already seen, as the runner never
+// reuses one, and, with the runner's MCP server, the order the CLI yields the
+// two send_message turns in. Last, it reads out of the CLI's code the prompt the
+// CLI injects when its input closes while teammates are up, which no case here
+// makes it send.
 import http from 'http';
 import { spawn } from 'child_process';
 import { randomUUID } from 'crypto';
@@ -35,6 +38,8 @@ import { cliModules } from './cli-modules.mjs';
 import { sourceHash } from './source-hash.mjs';
 
 const RUNNER = '/tmp/dist/index.js';
+const MCP_SERVER = '/tmp/dist/ipc-mcp-stdio.js';
+const SEND_MESSAGE = 'mcp__paperclaw__send_message';
 const NODE_MODULES = '/app/node_modules';
 const SDK = '@anthropic-ai/claude-agent-sdk';
 const SDK_PACKAGE = `${NODE_MODULES}/${SDK}/package.json`;
@@ -180,6 +185,22 @@ function lastToolInput(msgs) {
   }
   return null;
 }
+/** The first probe marker in a text, or `none`. */
+const markerOf = (t) => (t.match(/PROBE-[A-Z]+/) || ['none'])[0];
+
+/**
+ * The markers anywhere in the messages after the conversation's last assistant
+ * message, a tool result's content included (where the CLI puts a message
+ * merged into the turn), when that message's last tool call is send_message;
+ * else null.
+ */
+function afterSendMessage(msgs) {
+  const i = msgs.findLastIndex((m) => m.role === 'assistant');
+  const content = Array.isArray(msgs[i]?.content) ? msgs[i].content : [];
+  if (content.filter((x) => x.type === 'tool_use').pop()?.name !== SEND_MESSAGE) return null;
+  return JSON.stringify(msgs.slice(i + 1)).match(/PROBE-[A-Z]+/g) ?? [];
+}
+
 /** A block or message text as the history below names it. */
 function partName(t) {
   if (t.startsWith('<system-reminder>')) return 'reminder';
@@ -219,6 +240,8 @@ const once = new Set();
 let modelSaw = null;
 // The running container's command that must land behind a notification turn.
 let behindNotification = null;
+// Sends the follow-up that lands while the API call returning send_message runs.
+let mergeAfterSend = null;
 
 function reply(b) {
   const msgs = b.messages || [];
@@ -244,6 +267,9 @@ function reply(b) {
   }
   // A background agent that answers once, 2 s after its dispatch.
   if (textOf(msgs[0]?.content).includes('QUICK-WORK')) return { blocks: [text('QUICK-DONE')], delayMs: 2000 };
+  // The closing text after a send_message call, naming what came after it.
+  const sent = afterSendMessage(msgs);
+  if (sent) return { blocks: [text(['ANSWER after send_message', ...sent].join(' '))] };
   // A follow-up after a failed turn answers with the history its request
   // carried: whether the CLI sent the failed turn's prompt again, or only
   // kept it where it was. Before the tool loop below: the CLI may send the
@@ -310,6 +336,15 @@ function reply(b) {
         })],
         stop: 'tool_use',
       };
+    case 'PROBE-SENDTEXT':
+      return { blocks: [tool(SEND_MESSAGE, { text: 'the answer, as a message' })], stop: 'tool_use' };
+    case 'PROBE-SENDMERGE': {
+      // Lands during this API call, before the send_message runs.
+      const merge = mergeAfterSend;
+      mergeAfterSend = null;
+      if (merge) setTimeout(merge, 1000);
+      return { blocks: [tool(SEND_MESSAGE, { text: 'the answer, as a message' })], stop: 'tool_use', delayMs: 3000 };
+    }
     case 'PROBE-EMPTY':
       return { blocks: [text('')] };
     case 'PROBE-REFUSED':
@@ -582,6 +617,20 @@ const CONTAINERS = [
       3: close,
     },
   },
+  // A turn calls send_message, then ends with text. In the next, a follow-up
+  // lands while the API call that returns the send_message runs: the CLI
+  // merges it into that turn after the call.
+  {
+    freshHome: true,
+    prompt: 'PROBE-SENDTEXT answer with send_message, then close with text',
+    promptRef: 'r-send',
+    mergeAfterSend: ['0081-merged.json', 'PROBE-SENDMERGED sent while send_message is due', 'r-send-merged'],
+    cases: ['closing text after send_message', 'closing text after send_message and a merged follow-up'],
+    after: {
+      1: () => writeInput('0080-send.json', 'PROBE-SENDMERGE answer with send_message again', 'r-send-merge'),
+      2: close,
+    },
+  },
   // A scheduled run whose turn dispatches a background agent, its input
   // closed while the agent runs: the CLI runs the turn the agent's
   // notification starts, then exits.
@@ -694,6 +743,7 @@ function runContainer(spec, sessionId) {
     for (const f of fs.readdirSync(IPC_INPUT_DIR)) fs.rmSync(path.join(IPC_INPUT_DIR, f), { force: true });
     if (spec.leftover) writeInput(...spec.leftover);
     behindNotification = spec.behindNotification ?? null;
+    mergeAfterSend = spec.mergeAfterSend ? () => writeInput(...spec.mergeAfterSend) : null;
     const mine = [];
     // The SDK results' subtypes, in order, read off the runner's log.
     const subtypes = [];
@@ -754,7 +804,7 @@ function runContainer(spec, sessionId) {
         if (process.env.PROBE_VERBOSE) log(line);
         const result = line.match(/Result #\d+: subtype=(\S+)/);
         if (result) subtypes.push(result[1]);
-        if (/Input no result answered|Turn attribution off/.test(line)) {
+        if (/Input no result answered|Turn attribution off|Closing text withheld/.test(line)) {
           notes.push(line.replace(/^\[agent-runner\] /, ''));
         }
         const tools = line.match(/Tools offered: (.*)$/);
@@ -810,7 +860,6 @@ async function reusedUuidCase() {
   const events = [];
   const names = new Map();
   const name = (uuid) => names.get(uuid) ?? 'an unknown uuid';
-  const markerOf = (t) => (t.match(/PROBE-[A-Z]+/) || ['none'])[0];
   const record = (event) => {
     events.push(event);
     log('REUSED', event);
@@ -853,6 +902,66 @@ async function reusedUuidCase() {
 }
 
 /**
+ * A stream message as the events the runner's closing-text rule reads
+ * (container/agent-runner/src/closing-text.ts): one per content block of an
+ * assistant or user message, a subagent's named so.
+ */
+function streamEvents(m) {
+  if (m.type === 'user' && m.isReplay) return [`replay ${markerOf(textOf(m.message?.content))}`];
+  if (m.type === 'system') {
+    return m.subtype === 'init' || m.subtype === 'task_notification' ? [`system/${m.subtype}`] : [];
+  }
+  if (m.type === 'result') return [`result ${m.subtype}${m.is_error ? ' is_error' : ''}`];
+  if (m.type !== 'assistant' && m.type !== 'user') return [];
+  const who = m.parent_tool_use_id ? `subagent ${m.type}` : m.type;
+  const content = Array.isArray(m.message?.content) ? m.message.content : [{ type: 'text' }];
+  return content.map((b) => `${who} ${b.type}${b.type === 'tool_use' ? ` ${b.name}` : ''}${b.is_error ? ' is_error' : ''}`);
+}
+
+/**
+ * The two send_message turns of the runner's container, with the CLI driven
+ * directly and the runner's MCP server: each turn's events, in the order the
+ * CLI yields them.
+ */
+async function sendMessageOrderCase() {
+  const { query } = await import(SDK_MODULE);
+  const stream = new PushStream();
+  const turns = [];
+  let events = [];
+  stream.push('PROBE-SENDTEXT answer with send_message, then close with text', randomUUID());
+  for await (const m of query({
+    prompt: stream,
+    options: {
+      cwd: fs.mkdtempSync('/tmp/probe-send-'),
+      env: { ...cliEnv, HOME: seededHome(), ANTHROPIC_API_KEY: 'offline-probe-key' },
+      extraArgs: { 'replay-user-messages': null },
+      permissionMode: 'bypassPermissions',
+      allowDangerouslySkipPermissions: true,
+      mcpServers: {
+        paperclaw: {
+          command: 'node',
+          args: [MCP_SERVER],
+          env: { PAPERCLAW_CHAT_JID: 'probe@g.us', PAPERCLAW_GROUP_FOLDER: 'probe', PAPERCLAW_IS_MAIN: '1' },
+        },
+      },
+    },
+  })) {
+    events.push(...streamEvents(m));
+    if (m.type !== 'result') continue;
+    log('SEND ORDER', JSON.stringify(events));
+    turns.push(events);
+    events = [];
+    if (turns.length === 1) {
+      mergeAfterSend = () => stream.push('PROBE-SENDMERGED sent while send_message is due', randomUUID());
+      stream.push('PROBE-SENDMERGE answer with send_message again', randomUUID());
+    } else {
+      stream.end();
+    }
+  }
+  return turns;
+}
+
+/**
  * The prompt the CLI injects when its input closes while teammates are up,
  * read at its injection site in the CLI's code: the constant the module that
  * queues it as a harness prompt declares.
@@ -870,6 +979,7 @@ function cliShutdownPrompt() {
 
 server.listen(PORT, '127.0.0.1', async () => {
   let reusedUuid;
+  let sendMessageOrder;
   const timer = setTimeout(() => {
     log('TIMEOUT; outputs so far:', JSON.stringify(outputs));
     process.exit(2);
@@ -879,6 +989,7 @@ server.listen(PORT, '127.0.0.1', async () => {
     let session;
     for (const spec of CONTAINERS) session = await runContainer(spec, session);
     reusedUuid = await reusedUuidCase();
+    sendMessageOrder = await sendMessageOrderCase();
   } catch (err) {
     log('FAILED:', err.message, '; outputs so far:', JSON.stringify(outputs));
     process.exit(1);
@@ -895,6 +1006,7 @@ server.listen(PORT, '127.0.0.1', async () => {
     outputs,
     runnerNotes: notes,
     reusedUuid,
+    sendMessageOrder,
     cliShutdownPrompt: cliShutdownPrompt(),
   };
   process.stdout.write(JSON.stringify(fixture, null, 2) + '\n');

@@ -1077,7 +1077,8 @@ Run this loop on every user message that involves a paper, AND every time a `<ta
 > **⚠️ Past-incident note:** In a previous session, 3 subagents completed their work (created Notion pages, returned `{"status":"done"}`) but the main agent never recorded their results, kept saying "still in progress" for 28+ hours, and the user noticed only because they checked Notion themselves. Record every notification in the queue in the turn it arrives.
 
 6. **Final report.** When queue has no `pending` AND no `in_progress` entries (all done/failed):
-   - Send ONE `send_message`:
+   - Delete `papers_queue.json`.
+   - Then send ONE `send_message`, the turn's last action:
      ```
      논문 처리 완료
      ✓ 성공: M편
@@ -1086,7 +1087,6 @@ Run this loop on every user message that involves a paper, AND every time a `<ta
      ✗ 실패: K편
        • <title 3> — <error>
      ```
-   - Delete `papers_queue.json`.
 
 7. **Overflow to 5.5h scheduler.** If `session_processed >= 9` AND there are still `pending` entries, do not dispatch more this session. Schedule:
    ```
@@ -1176,7 +1176,7 @@ When a scheduled task fires and finds `papers_queue.json` with `pending` entries
 
 > **In a SCHEDULED run, end your turn after dispatching: each subagent's notification starts your next turn.**
 >
-> A scheduled task's container takes no messages, and `task-scheduler.ts` closes its input shortly after your turn ends. The CLI still waits for every background subagent before it exits, and runs a turn for each one's `<task-notification>` (step 5): record its result, dispatch the next `pending`, and end that turn too. The container exits once no subagent is running. Do not hold a turn open to wait. `task-scheduler.ts` forwards every turn's text to the group, less any `<internal>` block: keep the whole text of the turn that dispatches the subagents, and of each notification turn, inside `<internal>` until the last subagent you dispatched has reported, then send one report (step 6), with that turn's own text inside `<internal>` too. Send the final report only once `pending == 0 && in_progress == 0` (or, when you must stop early, leave the queue in a correct `pending` state and say how many remain). A batch left correctly `pending` is safe: `sweep_batch_queue.py` (on the 5-min healer) detects a stranded queue — untouched for ≥20 min with no agent container alive — reconciles dead `in_progress` back to `pending`, and schedules a fresh resume. That is the backstop, not the plan.
+> A scheduled task's container takes no messages, and `task-scheduler.ts` closes its input shortly after your turn ends. The CLI still waits for every background subagent before it exits, and runs a turn for each one's `<task-notification>` (step 5): record its result, dispatch the next `pending`, and end that turn too. The container exits once no subagent is running. Do not hold a turn open to wait. `task-scheduler.ts` forwards every turn's text to the group, less any `<internal>` block: keep the whole text of the turn that dispatches the subagents, and of each notification turn, inside `<internal>` until the last subagent you dispatched has reported, then send one report (step 6) with `send_message` as that turn's last action, so its closing text is not sent. Send the final report only once `pending == 0 && in_progress == 0` (or, when you must stop early, leave the queue in a correct `pending` state and say how many remain). A batch left correctly `pending` is safe: `sweep_batch_queue.py` (on the 5-min healer) detects a stranded queue — untouched for ≥20 min with no agent container alive — reconciles dead `in_progress` back to `pending`, and schedules a fresh resume. That is the backstop, not the plan.
 
 #### Why No "Single Paper Exception"
 
@@ -1197,7 +1197,7 @@ Earlier versions of this doc had a fast-path for single papers (main agent proce
 
 Your output is sent to the user or group.
 
-You also have `mcp__paperclaw__send_message` which sends a message immediately while you're still working. This is useful when you want to acknowledge a request before starting longer work.
+You also have `mcp__paperclaw__send_message` which sends a message immediately while you're still working. This is useful when you want to acknowledge a request before starting longer work. When it is the last thing your turn does, the text you end the turn with is not sent: put everything for the user in the message.
 
 ### Internal thoughts
 
@@ -1209,7 +1209,7 @@ If part of your output is internal reasoning rather than something for the user,
 Here are the key findings from the research...
 ```
 
-Text inside `<internal>` tags is logged but not sent to the user. If you've already sent the key information via `send_message`, you can wrap the recap in `<internal>` to avoid sending it again.
+Text inside `<internal>` tags is logged but not sent to the user.
 
 ### Sub-agents and teammates
 
