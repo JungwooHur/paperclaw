@@ -393,6 +393,12 @@ describe('the turn attribution probe', () => {
         text: true,
         turn: { inputs: ['r-send-merge', 'r-send-merged'] },
       },
+      {
+        case: 'closing text after send_message and a call beside it',
+        subtype: 'success',
+        text: true,
+        turn: { inputs: ['r-send-par'] },
+      },
       // Input closed while a background agent ran: the CLI waited for it,
       // and its notification's turn still ran, as one no input started.
       {
@@ -576,7 +582,7 @@ describe('the turn attribution probe', () => {
     );
   });
 
-  it('withheld the closing text of a turn that ended on send_message, and kept it after a merged follow-up', () => {
+  it('withheld the closing text of a turn that ended on send_message, and kept it after a merged follow-up or a call beside it', () => {
     const answer = (name: string) =>
       fixture.outputs.find((o) => o.case === name)?.result;
     expect(answer('closing text after send_message')).toBe(
@@ -586,32 +592,45 @@ describe('the turn attribution probe', () => {
     expect(
       answer('closing text after send_message and a merged follow-up'),
     ).toBe('ANSWER after send_message PROBE-SENDMERGED');
+    // The model saw the shell's output after the calls.
+    expect(answer('closing text after send_message and a call beside it')).toBe(
+      'ANSWER after send_message PROBE-PARWORK',
+    );
   });
 
   it('saw the CLI yield a send_message turn in the order the closing-text rule reads', () => {
     // The CLI driven directly with the runner's MCP server: per turn, the
-    // stream messages the rule reads, one per content block.
-    const call = 'assistant tool_use mcp__paperclaw__send_message';
-    expect(fixture.sendMessageOrder).toEqual([
-      [
-        'system/init',
-        'replay PROBE-SENDTEXT',
-        call,
-        'user tool_result',
-        'assistant text',
-        'result success',
-      ],
-      // The merged follow-up's replay follows the call's result.
-      [
-        'system/init',
-        'replay PROBE-SENDMERGE',
-        call,
-        'user tool_result',
-        'replay PROBE-SENDMERGED',
-        'assistant text',
-        'result success',
-      ],
+    // stream messages the rule reads, one per content block, a main-agent
+    // assistant message's suffixed by its API response's ordinal.
+    const call = 'assistant tool_use mcp__paperclaw__send_message #1';
+    const [first, merged, beside] = fixture.sendMessageOrder ?? [];
+    expect(first).toEqual([
+      'system/init',
+      'replay PROBE-SENDTEXT',
+      call,
+      'user tool_result',
+      'assistant text #2',
+      'result success',
     ]);
+    // The merged follow-up's replay follows the call's result.
+    expect(merged).toEqual([
+      'system/init',
+      'replay PROBE-SENDMERGE',
+      call,
+      'user tool_result',
+      'replay PROBE-SENDMERGED',
+      'assistant text #2',
+      'result success',
+    ]);
+    // One response's calls share its id, in whatever order the CLI yields
+    // their results among them.
+    expect(beside?.filter((e) => e.startsWith('assistant'))).toEqual([
+      'assistant tool_use Bash #1',
+      call,
+      'assistant text #2',
+    ]);
+    expect(beside?.filter((e) => e === 'user tool_result')).toHaveLength(2);
+    expect(fixture.sendMessageOrder).toHaveLength(3);
   });
 
   it('turned attribution off only where replay was broken, and logged the failed input as unanswered and the withheld closing text', () => {

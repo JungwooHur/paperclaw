@@ -1,6 +1,6 @@
 {
   "sdkVersion": "0.3.337",
-  "sourceHash": "e89429456952292a7b958f71301248948cc57fe6d9cab6adfb30279137a48ac9",
+  "sourceHash": "93dcca61447508d416f0c863bfca0770efa4aec35922b4c34fc2f1c89c703213",
   "offeredTools": [
     [
       "Bash",
@@ -168,7 +168,7 @@
     {
       "case": "slash command: local",
       "status": "success",
-      "result": "Estimated cost:        $0.0019\nTotal duration (API):  7s\nTotal duration (wall): 21s\nTotal code changes:    0 lines added, 0 lines removed\nUsage by model:\n   claude-sonnet-4-5:  180 input, 90 output, 0 cache read, 0 cache write ($0.0019)\nPrompt cache (main):   1 request · 0% of input tokens from cache · no misses · no prompt caching reported by the API",
+      "result": "Estimated cost:        $0.0019\nTotal duration (API):  7s\nTotal duration (wall): 22s\nTotal code changes:    0 lines added, 0 lines removed\nUsage by model:\n   claude-sonnet-4-5:  180 input, 90 output, 0 cache read, 0 cache write ($0.0019)\nPrompt cache (main):   1 request · 0% of input tokens from cache · no misses · no prompt caching reported by the API",
       "turn": {
         "inputs": [
           "r-cost"
@@ -352,7 +352,7 @@
     {
       "case": "stream broke after its acknowledgement",
       "status": "success",
-      "result": "API Error: API returned an empty or malformed response (HTTP 200) — check for a proxy or gateway intercepting the request. Response: content-type event-stream, body is an event stream (the non-streaming request was answered with a stream), 255 bytes, request-id req_probe, intermediary headers transfer-encoding. This was the non-streaming retry of streaming request req_probe, which failed with: no_events, StreamNoEventsError; 1 stream event received, first after 4 ms, none in the final 1 ms.",
+      "result": "API Error: API returned an empty or malformed response (HTTP 200) — check for a proxy or gateway intercepting the request. Response: content-type event-stream, body is an event stream (the non-streaming request was answered with a stream), 255 bytes, request-id req_probe, intermediary headers transfer-encoding. This was the non-streaming retry of streaming request req_probe, which failed with: no_events, StreamNoEventsError; 1 stream event received, first after 5 ms, none in the final 1 ms.",
       "turn": {
         "inputs": [
           "r-broken"
@@ -440,6 +440,17 @@
       "subtype": "success"
     },
     {
+      "case": "closing text after send_message and a call beside it",
+      "status": "success",
+      "result": "ANSWER after send_message PROBE-PARWORK",
+      "turn": {
+        "inputs": [
+          "r-send-par"
+        ]
+      },
+      "subtype": "success"
+    },
+    {
       "case": "background dispatch, then its input closes",
       "status": "success",
       "result": "ANSWER after-tool",
@@ -474,7 +485,7 @@
     {
       "case": "usage-limit refusal",
       "status": "success",
-      "result": "You've hit your 5-hour limit · resets 8:45am (UTC)",
+      "result": "You've hit your 5-hour limit · resets 8:58am (UTC)",
       "turn": {
         "inputs": [
           "r-refused"
@@ -576,18 +587,28 @@
     [
       "system/init",
       "replay PROBE-SENDTEXT",
-      "assistant tool_use mcp__paperclaw__send_message",
+      "assistant tool_use mcp__paperclaw__send_message #1",
       "user tool_result",
-      "assistant text",
+      "assistant text #2",
       "result success"
     ],
     [
       "system/init",
       "replay PROBE-SENDMERGE",
-      "assistant tool_use mcp__paperclaw__send_message",
+      "assistant tool_use mcp__paperclaw__send_message #1",
       "user tool_result",
       "replay PROBE-SENDMERGED",
-      "assistant text",
+      "assistant text #2",
+      "result success"
+    ],
+    [
+      "system/init",
+      "replay PROBE-SENDPAR",
+      "assistant tool_use Bash #1",
+      "assistant tool_use mcp__paperclaw__send_message #1",
+      "user tool_result",
+      "user tool_result",
+      "assistant text #2",
       "result success"
     ]
   ],

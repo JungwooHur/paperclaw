@@ -28,14 +28,21 @@ const notification: StreamMessage = {
   subtype: 'task_notification',
 };
 
+/**
+ * An assistant message with these tool calls. `response` is the API
+ * response's `message.id`, which the CLI repeats on every message it splits
+ * one response into.
+ */
 function call(
   calls: [name: string, id: string][],
   parent: string | null = null,
+  response = `msg_${calls[0][1]}`,
 ): StreamMessage {
   return {
     type: 'assistant',
     parent_tool_use_id: parent,
     message: {
+      id: response,
       content: calls.map(([name, id]) => ({
         type: 'tool_use',
         id,
@@ -111,6 +118,22 @@ describe('closing text after send_message', () => {
     expect(log.mock.calls[0][0]).toContain('I sent the summary.');
   });
 
+  it('is withheld when send_message came in a response after the work', () => {
+    const out = closingOf(
+      [
+        init,
+        replay,
+        call([['Bash', 'toolu_bash']]),
+        toolResult('toolu_bash'),
+        call([[SEND_MESSAGE, 'toolu_send']]),
+        toolResult('toolu_send'),
+        text('Sent.'),
+      ],
+      'Sent.',
+    );
+    expect(out).toBe('<internal>Sent.</internal>');
+  });
+
   it('is withheld when the turn ended on parallel send_message calls', () => {
     for (const results of [
       ['toolu_send_a', 'toolu_send_b'],
@@ -132,7 +155,50 @@ describe('closing text after send_message', () => {
     }
   });
 
+  it('is withheld for parallel send_message calls yielded one result at a time', () => {
+    // The CLI runs a call as soon as its block ends, so its result can come
+    // before the response's next call.
+    const out = closingOf(
+      [
+        init,
+        replay,
+        call([[SEND_MESSAGE, 'toolu_send_a']], null, 'msg_1'),
+        toolResult('toolu_send_a'),
+        call([[SEND_MESSAGE, 'toolu_send_b']], null, 'msg_1'),
+        toolResult('toolu_send_b'),
+      ],
+      'Done.',
+    );
+    expect(out).toBe('<internal>Done.</internal>');
+  });
+
   it.each<[string, StreamMessage[]]>([
+    [
+      'the result of a call yielded before send_message in the same response',
+      [
+        init,
+        replay,
+        call([['Read', 'toolu_read']], null, 'msg_1'),
+        toolResult('toolu_read'),
+        call([[SEND_MESSAGE, 'toolu_send']], null, 'msg_1'),
+        toolResult('toolu_send'),
+      ],
+    ],
+    [
+      'a failed send_message yielded before another in the same response',
+      [
+        init,
+        replay,
+        call([[SEND_MESSAGE, 'toolu_send_a']], null, 'msg_1'),
+        toolResult('toolu_send_a', true),
+        call([[SEND_MESSAGE, 'toolu_send_b']], null, 'msg_1'),
+        toolResult('toolu_send_b'),
+      ],
+    ],
+    [
+      'a send_message whose result never came',
+      [init, replay, call([[SEND_MESSAGE, 'toolu_send']])],
+    ],
     [
       'another main-agent tool call',
       [...SENT, call([['Bash', 'toolu_bash']]), toolResult('toolu_bash')],

@@ -338,6 +338,16 @@ function reply(b) {
       };
     case 'PROBE-SENDTEXT':
       return { blocks: [tool(SEND_MESSAGE, { text: 'the answer, as a message' })], stop: 'tool_use' };
+    case 'PROBE-SENDPAR':
+      // A shell call and send_message in one response: the text after them
+      // can answer from the shell's output.
+      return {
+        blocks: [
+          tool('Bash', { command: 'echo PROBE-PARWORK', description: 'work beside send_message' }),
+          tool(SEND_MESSAGE, { text: 'the answer, as a message' }),
+        ],
+        stop: 'tool_use',
+      };
     case 'PROBE-SENDMERGE': {
       // Lands during this API call, before the send_message runs.
       const merge = mergeAfterSend;
@@ -619,16 +629,22 @@ const CONTAINERS = [
   },
   // A turn calls send_message, then ends with text. In the next, a follow-up
   // lands while the API call that returns the send_message runs: the CLI
-  // merges it into that turn after the call.
+  // merges it into that turn after the call. In the third, one response
+  // calls a shell command and send_message.
   {
     freshHome: true,
     prompt: 'PROBE-SENDTEXT answer with send_message, then close with text',
     promptRef: 'r-send',
     mergeAfterSend: ['0081-merged.json', 'PROBE-SENDMERGED sent while send_message is due', 'r-send-merged'],
-    cases: ['closing text after send_message', 'closing text after send_message and a merged follow-up'],
+    cases: [
+      'closing text after send_message',
+      'closing text after send_message and a merged follow-up',
+      'closing text after send_message and a call beside it',
+    ],
     after: {
       1: () => writeInput('0080-send.json', 'PROBE-SENDMERGE answer with send_message again', 'r-send-merge'),
-      2: close,
+      2: () => writeInput('0082-par.json', 'PROBE-SENDPAR answer with work and send_message together', 'r-send-par'),
+      3: close,
     },
   },
   // A scheduled run whose turn dispatches a background agent, its input
@@ -919,15 +935,22 @@ function streamEvents(m) {
 }
 
 /**
- * The two send_message turns of the runner's container, with the CLI driven
+ * The three send_message turns of the runner's container, with the CLI driven
  * directly and the runner's MCP server: each turn's events, in the order the
- * CLI yields them.
+ * CLI yields them, a main-agent assistant message's suffixed `#n` by the
+ * ordinal of its API response (`message.id`) in the turn.
  */
 async function sendMessageOrderCase() {
   const { query } = await import(SDK_MODULE);
   const stream = new PushStream();
   const turns = [];
   let events = [];
+  let responses = [];
+  const response = (m) => {
+    if (m.type !== 'assistant' || m.parent_tool_use_id) return '';
+    if (!responses.includes(m.message?.id)) responses.push(m.message?.id);
+    return ` #${responses.indexOf(m.message?.id) + 1}`;
+  };
   stream.push('PROBE-SENDTEXT answer with send_message, then close with text', randomUUID());
   for await (const m of query({
     prompt: stream,
@@ -946,14 +969,17 @@ async function sendMessageOrderCase() {
       },
     },
   })) {
-    events.push(...streamEvents(m));
+    events.push(...streamEvents(m).map((e) => e + response(m)));
     if (m.type !== 'result') continue;
     log('SEND ORDER', JSON.stringify(events));
     turns.push(events);
     events = [];
+    responses = [];
     if (turns.length === 1) {
       mergeAfterSend = () => stream.push('PROBE-SENDMERGED sent while send_message is due', randomUUID());
       stream.push('PROBE-SENDMERGE answer with send_message again', randomUUID());
+    } else if (turns.length === 2) {
+      stream.push('PROBE-SENDPAR answer with work and send_message together', randomUUID());
     } else {
       stream.end();
     }
