@@ -44,8 +44,9 @@ def refusal(status, code, message, retry_after=None):
                            "message": message}, retry_after)
 
 
-class FakeNotion:
-    """Answers each send with the next scripted outcome and records it.
+class FakeUrlopen:
+    """`urlopen` as `notion_api.Http` calls it: answers each send with the next
+    scripted outcome and records it.
 
     A dict is the JSON body of a success; an exception is raised as it is.
     """
@@ -99,7 +100,7 @@ def notion(monkeypatch, clock):
     monkeypatch.setattr(notion_api, "transport", notion_api.Http())
 
     def install(*outcomes):
-        fake = FakeNotion(outcomes)
+        fake = FakeUrlopen(outcomes)
         monkeypatch.setattr(notion_api.urllib.request, "urlopen", fake)
         return fake
 

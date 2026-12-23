@@ -11,7 +11,15 @@ citation anchors, so there is nothing to check the page's numbering against. It
 is used only where the numbering is the paper's own, which is the normal case
 for a translation made from the paper itself.
 """
+import os
+import urllib.request
+
+import pytest
+
+from in_memory_page import heading, nth_append, para, plain, text, texts
+import link_references as lr
 import nature_source as ns
+import notion_api
 
 
 PAGE = '''
@@ -103,3 +111,93 @@ class TestLinkingByNumber:
         entries = [{"num": n, "label": str(n), "text": f"work {n}"}
                    for n in (1, 2, 3)]
         assert ns.identity_mapping("연구 [1-3] 참고", entries) == [1, 2, 3]
+
+
+ARTICLE = "https://www.nature.com/articles/s00000-000-0000-0"
+WRITTEN = ["[1] Author, A. A first work. PhD thesis (1994)",
+           "[2] Second, B. A second work & more. In A Venue (2006)",
+           "[11] Third, C. A third work (2006)"]
+CITING = "서론에서 [1]과 [2, 11]을 인용한다."
+
+
+class Response:
+    """An answer of `urlopen` carrying `body`."""
+
+    def __init__(self, body):
+        self.body = body
+
+    def read(self):
+        return self.body.encode()
+
+
+@pytest.fixture
+def article(monkeypatch):
+    """Serves `PAGE` at `ARTICLE` only, to a bounded fetch."""
+    def urlopen(request, timeout):
+        assert 0 < timeout < float("inf") and request.full_url == ARTICLE
+        return Response(PAGE)
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+
+
+def cited_page(in_memory_page):
+    return in_memory_page([para(text(CITING)), para(text("평범한 문단입니다."))])
+
+
+class TestLinkingAPage:
+
+    def test_the_list_lands_after_the_body(self, in_memory_page, article):
+        page = cited_page(in_memory_page)
+        ns.link_page(page.page_id, ARTICLE, apply=True)
+        assert texts(notion_api.children(page.page_id)) == [
+            CITING, "평범한 문단입니다.", "References"] + WRITTEN
+
+    def test_each_marker_links_to_its_own_entry(self, in_memory_page, article):
+        page = cited_page(in_memory_page)
+        rep = ns.link_page(page.page_id, ARTICLE, apply=True)
+        blocks = notion_api.children(page.page_id)
+        by_id = {b["id"].replace("-", ""): plain(b) for b in blocks}
+        links = [(s["plain_text"], by_id[s["href"].rsplit("#", 1)[1]])
+                 for s in blocks[0]["paragraph"]["rich_text"] if s["href"]]
+        assert links == [("1", WRITTEN[0]), ("2", WRITTEN[1]),
+                         ("11", WRITTEN[2])]
+        assert (plain(blocks[0]), rep["slots_linked"]) == (CITING, 3)
+
+    def test_a_page_with_a_list_is_left_alone(self, in_memory_page, article):
+        page = in_memory_page([para(text(CITING)), heading("References")]
+                              + [para(text(t)) for t in WRITTEN])
+        before = notion_api.children(page.page_id)
+        rep = ns.link_page(page.page_id, ARTICLE, apply=True)
+        assert rep["refs"] == "already present"
+        assert notion_api.children(page.page_id) == before
+
+    def test_a_dry_run_writes_nothing(self, in_memory_page, article):
+        page = cited_page(in_memory_page)
+        before = notion_api.children(page.page_id)
+        rep = ns.link_page(page.page_id, ARTICLE)
+        assert rep["refs"] == "would inject 3"
+        assert notion_api.children(page.page_id) == before
+
+
+def long_article(count):
+    """An article page whose bibliography holds `count` invented entries."""
+    return "<ol>\n" + "".join(
+        f'<li class="c-article-references__item" data-counter="{n}"><p '
+        f'class="c-article-references__text" id="ref-CR{n}">Author{n}, A. '
+        f'An invented work {n} (2006)</p></li>\n'
+        for n in range(1, count + 1)) + "</ol>\n"
+
+
+class TestACutList:
+
+    def test_leaves_no_record_and_reports_what_landed(self, monkeypatch,
+                                                      in_memory_page):
+        monkeypatch.setattr(urllib.request, "urlopen",
+                            lambda request, timeout: Response(
+                                long_article(150)))
+        page = cited_page(in_memory_page)
+        page.fail_when("dropped", nth_append(2))
+        with pytest.raises(lr.ListCutShortError) as err:
+            ns.link_page(page.page_id, ARTICLE, apply=True)
+        assert err.value.landed == 99
+        folder = lr.CUT_LISTS_DIR
+        assert (os.listdir(folder) if os.path.isdir(folder) else []) == []

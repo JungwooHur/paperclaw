@@ -51,6 +51,7 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import notion_api  # noqa: E402
 
 # `[12]`, `[1,4]`, `[8–10]`. Requires a digit-only body so math like `[0,1)` or a
 # matrix `[i]` index can never be mistaken for a citation.
@@ -224,11 +225,7 @@ def build_map(cites: list, src_seq: dict):
 
 
 def remap(page_id: str, pdf_path: str, apply: bool = False, report: bool = False) -> dict:
-    import time
-    import verify_sections as vs
-    from translate_fulltext import notion
-
-    blocks = vs.fetch_blocks(page_id)
+    blocks = notion_api.children(page_id)
     cites = page_citations(blocks)
     src_seq = source_sections(pdf_path)
     maps, status = build_map(cites, src_seq)
@@ -286,8 +283,7 @@ def remap(page_id: str, pdf_path: str, apply: bool = False, report: bool = False
         rep["rewritten_blocks"] += 1
         rep["changed_slots"] += changed
         if apply:
-            notion("PATCH", f"/blocks/{b['id']}", {t: {"rich_text": new_spans}})
-            time.sleep(0.25)
+            notion_api.update_block(b["id"], {t: {"rich_text": new_spans}})
     return rep
 
 

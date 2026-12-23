@@ -88,11 +88,9 @@ def link_page(page_id: str, url: str, apply: bool = False) -> dict:
     arXiv path uses — nothing here parses entries to decide that, so no future
     label style can make it run away.
     """
-    import time
     import urllib.request
 
-    import verify_sections as vs
-    from translate_fulltext import notion
+    import notion_api
 
     article = article_url(url)
     rep = {"page": page_id, "source": article, "entries": 0,
@@ -110,7 +108,7 @@ def link_page(page_id: str, url: str, apply: bool = False) -> dict:
         rep["error"] = "no bibliography on the article page"
         return rep
 
-    blocks = vs.fetch_blocks(page_id)
+    blocks = notion_api.children(page_id)
     if not lr.may_inject_references(blocks):
         rep["refs"] = "already present"
         return rep
@@ -120,7 +118,7 @@ def link_page(page_id: str, url: str, apply: bool = False) -> dict:
         return rep
 
     texts = {entry["num"]: entry["text"] for entry in entries}
-    for block in lr.body_blocks_of(vs.fetch_blocks(page_id)):
+    for block in lr.body_blocks_of(notion_api.children(page_id)):
         kind = block["type"]
         spans = (block.get(kind) or {}).get("rich_text")
         if not spans:
@@ -130,9 +128,8 @@ def link_page(page_id: str, url: str, apply: bool = False) -> dict:
             continue
         rich = lr._rewrite_block(block, list(mapping), page_id, ref_ids, texts)
         lr.check_prose_only(spans, rich, block["id"])
-        notion("PATCH", f"/blocks/{block['id']}", {kind: {"rich_text": rich}})
+        notion_api.update_block(block["id"], {kind: {"rich_text": rich}})
         rep["slots_linked"] += len(mapping)
-        time.sleep(0.2)
     return rep
 
 

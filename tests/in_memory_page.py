@@ -35,7 +35,9 @@ EMPTY_PROPERTY = {"title": [], "rich_text": [], "url": None, "number": None,
 SCHEMA = {"title": {}, "rich_text": {}, "url": {},
           "number": {"format": "number"}, "select": {"options": []},
           "multi_select": {"options": []}}
-FAILURES = ("rate_limit", "server_error", "dropped")
+FAILURES = ("rate_limit", "server_error", "dropped", "conflict")
+# Failures Notion answers without applying the request.
+UNAPPLIED = ("rate_limit", "conflict")
 # Keys under which a request names an object by its id.
 ID_KEYS = ("id", "after", "page_id", "database_id", "block_id", "start_cursor")
 
@@ -56,6 +58,14 @@ def para(*spans: dict, children: list | None = None) -> dict:
     if children:
         block["paragraph"]["children"] = children
     return block
+
+
+def heading(content: str, level: int = 1) -> dict:
+    """A heading of `level` reading `content`, as Notion takes it in a
+    write."""
+    kind = f"heading_{level}"
+    return {"object": "block", "type": kind,
+            kind: {"rich_text": [text(content)]}}
 
 
 def plain(block: dict) -> str:
@@ -90,8 +100,9 @@ class InMemoryPage:
         self._rows = {}  # database id -> its page ids, in creation order
         self._uploads = {}
         self._children = {}  # page or block id -> child ids, archived included
-        # (kind, applied, matches) for the next request `matches(method, path)`
-        self._failure = None
+        # (kind, applied, matches) of each failure set and not yet met, in the
+        # order set
+        self._failures = []
         self.bot_id = next(self._ids)
         self._workspace_id = next(self._ids)
         self.page_id = next(self._ids)
@@ -107,19 +118,30 @@ class InMemoryPage:
     def fail_next(self, kind: str, applied: bool = False) -> None:
         """Makes the next request fail as `kind`, one of `FAILURES`, after
         applying it when `applied`."""
-        self._fail(kind, applied, lambda method, path: True)
+        self.fail_when(kind, lambda method, path: True, applied)
 
     def fail_next_append(self, kind: str, applied: bool = False) -> None:
         """Makes the next append fail as `fail_next` does; the requests before
         it are answered."""
-        self._fail(kind, applied, _appends)
+        self.fail_when(kind, _appends, applied)
 
-    def _fail(self, kind, applied, matches):
+    def fail_when(self, kind: str, matches, applied: bool = False) -> None:
+        """Makes the first request that `matches(method, path)` accepts fail
+        as `fail_next` does; the requests before it are answered.
+
+        Failures set and not yet met wait in the order set; a request meets
+        the first whose `matches` accepts it, and only those before that one
+        see it.
+
+        Raises:
+            ValueError: `kind` is not one of `FAILURES`, or is one of
+                `UNAPPLIED` with `applied`.
+        """
         if kind not in FAILURES:
             raise ValueError(f"no failure {kind!r}; one of {FAILURES}")
-        if kind == "rate_limit" and applied:
-            raise ValueError("Notion applies nothing it rate-limits")
-        self._failure = (kind, applied, matches)
+        if kind in UNAPPLIED and applied:
+            raise ValueError(f"Notion applies nothing it answers as {kind}")
+        self._failures.append((kind, applied, matches))
 
     def finish_upload(self, upload_id: str) -> None:
         """Marks a started file upload as sent."""
@@ -129,16 +151,14 @@ class InMemoryPage:
         """Answers one request as Notion does.
 
         Raises:
-            notion_api.Refused: Notion would refuse it, or a rate limit or a
-                server error was set to fail it.
+            notion_api.Refused: Notion would refuse it, or a rate limit, a
+                server error or a conflict was set to fail it.
             notion_api.NoResponse: A dropped connection was set to fail it.
         """
         request = f"{method} {path}"
-        failure = self._failure
-        if failure and failure[2](method, path):
-            self._failure = None
-        else:
-            failure = None
+        failure = next((f for f in self._failures if f[2](method, path)), None)
+        if failure:
+            self._failures.remove(failure)
         if failure and not failure[1]:
             raise _failure(request, failure[0])
         answer = self._answer(request, method, path, copy.deepcopy(body))
@@ -661,6 +681,13 @@ def _appends(method, path):
     return method == "PATCH" and path.endswith("/children")
 
 
+def nth_append(n: int):
+    """A `fail_when` matcher accepting the `n`-th append it sees, 1 the
+    first."""
+    seen = itertools.count(1)
+    return lambda method, path: _appends(method, path) and next(seen) == n
+
+
 def _failure(request, kind):
     if kind == "rate_limit":
         return notion_api.Refused(
@@ -671,4 +698,8 @@ def _failure(request, kind):
         return notion_api.Refused(
             request, 503, "service_unavailable",
             "Notion is unavailable, please try again later.")
+    if kind == "conflict":
+        return notion_api.Refused(
+            request, 409, "conflict_error",
+            "Conflict occurred while saving. Please try again.")
     return notion_api.NoResponse(f"{request}: no response: connection dropped")

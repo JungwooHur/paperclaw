@@ -18,6 +18,7 @@ import clean_source_urls as csu
 import collect_papers
 import extract_paper_figures as ef
 import link_references as lr
+import notion_api
 import verify_citations as vc
 
 
@@ -187,16 +188,16 @@ class TestSuffixedSectionIds:
             "1": [[1, 2]], "2": [[3], [4]]}
 
     @pytest.mark.parametrize("second", ["S2", "S2\\par"])
-    def test_the_page_links_both_sections(self, offline, monkeypatch, second):
+    def test_the_page_links_both_sections(self, offline, second):
         offline["html"] = two_sections(second)
-        page = [blk("h1", "heading_1", "1 서론 (Introduction)"),
-                blk("p1", "paragraph", "선행 연구 [1], [2]."),
-                blk("h2", "heading_1", "2 방법 (Method)"),
-                blk("p2", "paragraph", "이 방법 [3]."),
-                blk("h3", "heading_2", "2.1 세부 (Detail)"),
-                blk("p3", "paragraph", "세부 사항 [4].")]
-        monkeypatch.setattr(lr.vs, "fetch_blocks", lambda _: page)
-        rep = lr.link_page("p")
+        page_id = offline["hold"]([
+            blk("h1", "heading_1", "1 서론 (Introduction)"),
+            blk("p1", "paragraph", "선행 연구 [1], [2]."),
+            blk("h2", "heading_1", "2 방법 (Method)"),
+            blk("p2", "paragraph", "이 방법 [3]."),
+            blk("h3", "heading_2", "2.1 세부 (Detail)"),
+            blk("p3", "paragraph", "세부 사항 [4].")])
+        rep = lr.link_page(page_id)
         assert rep["sections_linked"] == 2
         assert rep["would_link"] == {"1": 2, "2": 2}
 
@@ -279,18 +280,26 @@ REFERENCE_LIST = [blk("h", "heading_1", "References")] + [
 
 
 @pytest.fixture
-def offline(monkeypatch):
-    """A translated page whose source is whatever the test sets."""
-    def no_writes(*_a, **_k):
-        raise AssertionError("wrote to Notion")
-    monkeypatch.setattr(lr, "notion", no_writes)
-    monkeypatch.setattr(lr.vs, "fetch_blocks", lambda _: [])
+def offline(monkeypatch, in_memory_page):
+    """A translated page held in memory, empty, whose source is whatever the
+    test sets; `hold(blocks)` holds another and returns its id. Each page held
+    is left as it was: these are dry runs."""
     monkeypatch.setattr(ef, "_has_body_to_anchor", lambda _: True)
     monkeypatch.setattr(collect_papers, "classify_translation", lambda _: "TRANSLATED")
     monkeypatch.setattr(ef, "arxiv_id_from_page", lambda _: "xxxx")
-    state = {"html": PAR}
+    held = []
+
+    def hold(blocks):
+        page = in_memory_page(blocks)
+        held.append((page, notion_api.children(page.page_id)))
+        return page.page_id
+
+    state = {"html": PAR, "hold": hold, "page": hold([])}
     monkeypatch.setattr(ef, "html_renders", lambda _: iter([(state["html"], "src")]))
-    return state
+    yield state
+    for page, before in held:
+        monkeypatch.setattr(notion_api, "transport", page)
+        assert notion_api.children(page.page_id) == before
 
 
 def heal(page="p"):
@@ -305,24 +314,24 @@ class TestAnUnreadableBibliographyIsReported:
         # "no bibliography in source" reads as a paper without references; this
         # is a parser that could not see them.
         offline["html"] = source([bibitem(n, n, t, suffix="\\relax") for n, t in ENTRIES])
-        rep = lr.link_page("p")
+        rep = lr.link_page(offline["page"])
         assert rep["entries"] == 0 and rep["bibitems"] == 3
         assert rep["error"] != "no bibliography in source"
 
     def test_the_healer_prints_it(self, offline, capsys):
         offline["html"] = source([bibitem(n, n, t, suffix="\\relax") for n, t in ENTRIES])
-        rep = heal("page-1")
+        rep = heal(offline["page"])
         err = capsys.readouterr().err
-        assert f"page-1: REFS error {rep['error']}" in err
+        assert f"{offline['page']}: REFS error {rep['error']}" in err
         assert len(err.strip().splitlines()) == 1
 
     def test_a_source_with_no_entries_at_all_is_printed_too(self, offline, capsys):
         # An HTML render with figures and no bibliography: native-latest has been
         # seen to drop the list that v1 carries.
         offline["html"] = figure(source([]))
-        rep = heal()
+        rep = heal(offline["page"])
         assert rep["error"] == "no bibliography in source"
-        assert "p: REFS error" in capsys.readouterr().err
+        assert f"{offline['page']}: REFS error" in capsys.readouterr().err
 
     def test_any_other_error_is_printed_and_the_report_returned(
             self, monkeypatch, capsys):
@@ -332,7 +341,7 @@ class TestAnUnreadableBibliographyIsReported:
         assert "p: REFS error something new went wrong" in capsys.readouterr().err
 
     def test_the_par_source_now_parses_and_says_nothing(self, offline, capsys):
-        rep = heal()
+        rep = heal(offline["page"])
         assert rep["entries"] == 3 and "error" not in rep
         assert capsys.readouterr().err == ""
 
@@ -343,29 +352,29 @@ class TestStatesThatAreNotFaultsStayQuiet:
     def test_a_page_whose_translation_has_not_arrived(
             self, offline, monkeypatch, capsys):
         monkeypatch.setattr(collect_papers, "classify_translation", lambda _: "PARTIAL")
-        assert heal()["deferred"]
+        assert heal(offline["page"])["deferred"]
         assert capsys.readouterr().err == ""
 
-    def test_a_page_that_already_has_its_list(self, offline, monkeypatch, capsys):
-        monkeypatch.setattr(lr.vs, "fetch_blocks", lambda _: REFERENCE_LIST)
-        assert heal()["refs"] == "already present"
+    def test_a_page_that_already_has_its_list(self, offline, capsys):
+        page_id = offline["hold"](REFERENCE_LIST)
+        assert heal(page_id)["refs"] == "already present"
         assert capsys.readouterr().err == ""
 
     def test_a_pdf_only_paper(self, offline, monkeypatch, capsys):
         monkeypatch.setattr(ef, "html_renders", lambda _: iter([]))
-        assert heal()["error"] == "no HTML source"
+        assert heal(offline["page"])["error"] == "no HTML source"
         assert capsys.readouterr().err == ""
 
     def test_a_page_that_answers_with_neither_figure_nor_list(
             self, offline, capsys):
         # What ar5iv serves, with a 200, for a paper it could not convert.
         offline["html"] = '<html><body><p>Conversion failed.</p></body></html>'
-        assert heal()["error"] == "no HTML source"
+        assert heal(offline["page"])["error"] == "no HTML source"
         assert capsys.readouterr().err == ""
 
     def test_a_paper_with_no_arxiv_source(self, offline, monkeypatch, capsys):
         monkeypatch.setattr(ef, "arxiv_id_from_page", lambda _: None)
-        assert heal()["error"] == "no arxiv id"
+        assert heal(offline["page"])["error"] == "no arxiv id"
         assert capsys.readouterr().err == ""
 
     def test_a_page_too_old_for_the_healer(self, monkeypatch, capsys):
@@ -416,7 +425,7 @@ class TestARenderWithNoFigureStillHasItsBibliography:
 
     def test_its_bibliography_is_read(self, offline, monkeypatch, capsys):
         self.renders(monkeypatch, PAR)
-        rep = heal()
+        rep = heal(offline["page"])
         assert rep["entries"] == 3 and "error" not in rep
         assert capsys.readouterr().err == ""
 
