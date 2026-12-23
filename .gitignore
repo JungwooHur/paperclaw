@@ -52,6 +52,7 @@ groups/main/research-papers/*
 !groups/main/research-papers/inline_emphasis.py
 !groups/main/research-papers/paragraph_headings.py
 !groups/main/research-papers/notion_retry.py
+!groups/main/research-papers/notion_api.py
 !groups/main/research-papers/question_shape.py
 !groups/main/research-papers/latin.py
 !groups/main/research-papers/page_kind.py

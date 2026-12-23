@@ -8,6 +8,8 @@ out of the page, and `strip_backmatter` — which archived from the first
 back-matter heading to the end of the page — would have removed a Methods
 section that sat below a translated reference list.
 """
+import in_memory_page as imp
+import notion_api
 import strip_backmatter as sb
 import verify_sections as vs
 
@@ -50,6 +52,62 @@ class TestTheCutStopsAtTheBody:
     def test_with_nothing_after_it_the_cut_runs_to_the_end(self):
         blocks = [heading("References"), para("목록")]
         assert sb.backmatter_end(blocks, 0) == 2
+
+
+def title(text):
+    return {"type": "heading_1", "heading_1": {"rich_text": [imp.text(text)]}}
+
+
+def paper(*tail):
+    """Three translated sections, then `tail`, as written to a page."""
+    body = []
+    for n, name in enumerate(("Introduction (서론)", "Method (방법)",
+                              "Conclusion (결론)"), 1):
+        body += [title(f"{n} {name}"), imp.para(imp.text(f"본문 {n}"))]
+    return body + list(tail)
+
+
+TRANSLATED_LIST = [title("References (참고문헌)"),
+                   imp.para(imp.text("1. 저자 그리고 저자"))]
+METHODS = [title("Methods"), imp.para(imp.text("방법 본문"))]
+
+
+class TestStrippingAPage:
+
+    def test_the_translated_list_goes_and_methods_stay(self, in_memory_page):
+        page = in_memory_page(paper(*TRANSLATED_LIST, *METHODS))
+        sb.strip_backmatter(page.page_id, apply=True)
+        assert imp.texts(notion_api.children(page.page_id))[-3:] == [
+            "본문 3", "Methods", "방법 본문"]
+
+    def test_it_reports_where_the_cut_began_and_what_it_archived(
+            self, in_memory_page):
+        page = in_memory_page(paper(*TRANSLATED_LIST, *METHODS))
+        rep = sb.strip_backmatter(page.page_id, apply=True)
+        assert (rep["backmatter_from"], rep["archived"]) == (
+            "References (참고문헌)", 2)
+
+    def test_a_second_pass_archives_nothing(self, in_memory_page):
+        page = in_memory_page(paper(*TRANSLATED_LIST, *METHODS))
+        sb.strip_backmatter(page.page_id, apply=True)
+        rep = sb.strip_backmatter(page.page_id, apply=True)
+        assert (rep["backmatter_from"], rep["archived"]) == (None, 0)
+
+    def test_without_apply_it_reports_and_writes_nothing(self,
+                                                         in_memory_page):
+        page = in_memory_page(paper(*TRANSLATED_LIST, *METHODS))
+        rep = sb.strip_backmatter(page.page_id)
+        assert (rep["would_archive"], rep["archived"]) == (2, 0)
+        assert len(notion_api.children(page.page_id)) == 10
+
+    def test_a_cut_over_half_the_page_is_refused(self, in_memory_page):
+        blocks = [title("Acknowledgments"),
+                  *[imp.para(imp.text(f"문단 {n}")) for n in range(4)],
+                  title("Methods"), imp.para(imp.text("방법 본문"))]
+        page = in_memory_page(blocks)
+        rep = sb.strip_backmatter(page.page_id, apply=True)
+        assert "refused" in rep and rep["archived"] == 0
+        assert len(notion_api.children(page.page_id)) == 7
 
 
 SOURCE = ("Conclusion\nWe present the model.\n1. Author, A. A work (2020).\n"

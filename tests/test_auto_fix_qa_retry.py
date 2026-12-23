@@ -207,69 +207,6 @@ class TestOnePageCannotEndTheScan:
             aq.main()
 
 
-class TestTheHealerQuery:
-    """`heal_paper_pages` queries the DB through this `api_post`."""
-
-    def test_a_rate_limit_is_not_retried_twice_over(self, notion):
-        # Its own wrapper used to retry every HTTP error `api_post` gave up
-        # on, so one throttled query made five times the attempts.
-        import heal_paper_pages as hp
-        tries = hp.QUERY_ATTEMPTS
-        fake = notion(*([429] * (tries * 5)))
-        with pytest.raises(urllib.error.HTTPError):
-            hp._post_retry("/databases/db/query", {})
-        assert len(fake.requests) == tries
-
-    def test_a_dropped_connection_is_still_retried(self, notion):
-        import heal_paper_pages as hp
-        fake = notion(urllib.error.URLError("reset"), {"results": []})
-        assert hp._post_retry("/databases/db/query", {}) == {"results": []}
-        assert len(fake.requests) == 2
-
-    def test_a_twenty_second_run_of_server_errors_is_outlasted(
-            self, monkeypatch):
-        # One failed query aborts every paper healer for the cycle. Its old
-        # wrapper waited 2+4+6+8 s between five sends; the shared ladder alone
-        # gives up after 7 s.
-        import heal_paper_pages as hp
-        clock = [0.0]
-
-        def sleep(seconds):
-            clock[0] += seconds
-
-        def urlopen(req, timeout=None):
-            if clock[0] < 20:
-                raise _http_error(502)
-            return _Reply({"results": []})
-
-        monkeypatch.setenv("NOTION_TOKEN", "test-token")
-        monkeypatch.setattr(aq.time, "sleep", sleep)
-        monkeypatch.setattr(aq.urllib.request, "urlopen", urlopen)
-        assert hp._post_retry("/databases/db/query", {}) == {"results": []}
-
-    @pytest.mark.parametrize("code", [502, 429])
-    def test_dropped_connections_and_errors_share_one_budget(
-            self, monkeypatch, code):
-        # Every dropped connection used to restart the HTTP ladder: five
-        # errors, a timeout, five errors again... came to 30 sends.
-        import heal_paper_pages as hp
-        sent = []
-
-        def urlopen(req, timeout=None):
-            sent.append(req)
-            if len(sent) % 6 == 0:
-                raise TimeoutError("timed out")
-            raise _http_error(code, retry_after="30" if code == 429 else None)
-
-        monkeypatch.setenv("NOTION_TOKEN", "test-token")
-        monkeypatch.setattr(aq.time, "sleep", lambda seconds: None)
-        monkeypatch.setattr(hp.time, "sleep", lambda seconds: None)
-        monkeypatch.setattr(aq.urllib.request, "urlopen", urlopen)
-        with pytest.raises(OSError):
-            hp._post_retry("/databases/db/query", {})
-        assert len(sent) <= hp.QUERY_ATTEMPTS
-
-
 def _text(content):
     return {"type": "text", "text": {"content": content}}
 

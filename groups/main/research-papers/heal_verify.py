@@ -26,7 +26,6 @@ import json
 import os
 import subprocess
 import sys
-import time
 from collections import Counter
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -35,7 +34,7 @@ import heading_bloat
 import paragraph_headings
 import list_markers
 import inline_emphasis
-from translate_fulltext import notion
+import notion_api
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _HEAD = ("heading_1", "heading_2", "heading_3")
@@ -164,7 +163,7 @@ def _key(block):
                        .split())
     if caption and payload.get("type") == "file":
         del payload["file"]
-    kids = [_key(c) for c in vs.fetch_blocks(block["id"])] if block.get("has_children") else []
+    kids = [_key(c) for c in notion_api.children(block["id"])] if block.get("has_children") else []
     return json.dumps([block["type"], caption, payload, kids], ensure_ascii=False,
                       sort_keys=True)
 
@@ -212,11 +211,12 @@ def dedupe_duplicates(page_id, blocks, apply):
           has a heading with children, text of its own that no copy outside the
           plan `_holds`, or `_unread` own blocks that such copies do not match
           one for one by `_key`.
-        RuntimeError: A PATCH failed; the other blocks were archived.
+        RuntimeError: An archive failed; the other blocks were archived.
     """
     # A top-level block with nothing in reading order, an empty column_list,
     # stands for itself.
-    held = {b["id"]: vs.reading_order([b]) or [b] for b in blocks}
+    held = {b["id"]: vs.reading_order([b], notion_api.children) or [b]
+            for b in blocks}
     ordered = [x for b in blocks for x in held[b["id"]]]
     top = {x["id"]: b["id"] for b in blocks for x in held[b["id"]]}
     sections = vs.group_sections(ordered)
@@ -277,10 +277,9 @@ def dedupe_duplicates(page_id, blocks, apply):
         failures = []
         for bid in to_archive:
             try:
-                notion("PATCH", f"/blocks/{bid}", {"archived": True})
-            except Exception as e:               # archive all we can, report failures
+                notion_api.archive_block(bid)
+            except notion_api.NotionError as e:  # archive all we can, report failures
                 failures.append((bid, str(e)))
-            time.sleep(0.34)
         if failures:
             raise RuntimeError(f"dedup failed on {len(failures)} block(s): {failures[:3]}")
     return len(to_archive)
@@ -297,19 +296,16 @@ def promote_paragraph_headings(page_id, findings, apply):
            for bid in f.get("block_ids", [])]
     fixed = 0
     for bid in ids:
-        block = notion("GET", f"/blocks/{bid}")
+        block = notion_api.block(bid)
         new = paragraph_headings.promote(block)
         if new is None:
             continue
         if apply:
-            kind = new["type"]
             # A block's type cannot be changed in place, so the heading is
             # inserted after the paragraph before the paragraph is archived —
             # a failed insert can then never empty the section.
-            notion("PATCH", f"/blocks/{page_id}/children",
-                   {"children": [new], "after": bid})
-            notion("PATCH", f"/blocks/{bid}", {"archived": True})
-            time.sleep(0.34)
+            notion_api.append(page_id, [new], after=bid)
+            notion_api.archive_block(bid)
         fixed += 1
     return fixed
 
@@ -320,12 +316,11 @@ def apply_emphasis(page_id, findings, apply):
            for bid in f.get("block_ids", [])]
     fixed = 0
     for bid in ids:
-        new = inline_emphasis.convert(notion("GET", f"/blocks/{bid}"))
+        new = inline_emphasis.convert(notion_api.block(bid))
         if new is None:
             continue
         if apply:
-            notion("PATCH", f"/blocks/{bid}", {new["type"]: new[new["type"]]})
-            time.sleep(0.34)
+            notion_api.update_block(bid, {new["type"]: new[new["type"]]})
         fixed += 1
     return fixed
 
@@ -336,14 +331,13 @@ def strip_list_markers(page_id, findings, apply):
            for bid in f.get("block_ids", [])]
     fixed = 0
     for bid in ids:
-        block = notion("GET", f"/blocks/{bid}")
+        block = notion_api.block(bid)
         new = list_markers.strip_marker(block)
         if new is None:
             continue
         if apply:
             kind = new["type"]
-            notion("PATCH", f"/blocks/{bid}", {kind: new[kind]})
-            time.sleep(0.34)
+            notion_api.update_block(bid, {kind: new[kind]})
         fixed += 1
     return fixed
 
@@ -366,15 +360,13 @@ def split_bloated_headings(page_id, findings, apply):
         return 0
     moved = 0
     for bid in ids:
-        block = notion("GET", f"/blocks/{bid}")
+        block = notion_api.block(bid)
         pair = heading_bloat.split_block(block)
         if pair is None:      # not a run-in title; the audit keeps reporting it
             continue
         if apply:
-            notion("PATCH", f"/blocks/{page_id}/children",
-                   {"children": list(pair), "after": bid})
-            notion("PATCH", f"/blocks/{bid}", {"archived": True})
-            time.sleep(0.34)
+            notion_api.append(page_id, list(pair), after=bid)
+            notion_api.archive_block(bid)
         moved += 1
     return moved
 
@@ -402,7 +394,7 @@ def heal_verify(page_id: str, apply: bool = False) -> dict:
         rep["findings"] = dict(kinds)
     # auto-repair DUPLICATE only, and only if the audit agrees one exists
     if kinds.get("DUPLICATE"):
-        blocks = vs.fetch_blocks(page_id)
+        blocks = notion_api.children(page_id)
         try:
             rep["deduped_blocks"] = dedupe_duplicates(page_id, blocks, apply)
         except DedupRefused as e:

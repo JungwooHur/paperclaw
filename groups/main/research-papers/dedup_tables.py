@@ -39,9 +39,9 @@ import argparse
 import json
 import os
 import sys
-import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import notion_api  # noqa: E402
 from extract_paper_tables import _cap_key, _image_caption, is_table_key  # noqa: E402
 
 
@@ -74,10 +74,7 @@ def duplicate_tables(blocks: list) -> list:
 
 
 def dedup_tables(page_id: str, apply: bool = False) -> dict:
-    import verify_sections as vs
-    from translate_fulltext import notion
-
-    blocks = vs.fetch_blocks(page_id)
+    blocks = notion_api.children(page_id)
     extra = duplicate_tables(blocks)
     extra_ids = set(extra)
     repeats = {}
@@ -92,11 +89,10 @@ def dedup_tables(page_id: str, apply: bool = False) -> dict:
         return rep
     for bid in extra:
         try:
-            notion("PATCH", f"/blocks/{bid}", {"archived": True})
+            notion_api.archive_block(bid)
             rep["archived"].append(bid)  # kept so an archive can be undone
-        except Exception as e:  # one stubborn block must not undo the rest
+        except notion_api.NotionError as e:
             rep.setdefault("archive_failed", []).append(f"{bid[-8:]}: {e}"[:120])
-        time.sleep(0.34)
     return rep
 
 

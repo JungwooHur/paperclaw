@@ -60,12 +60,10 @@ import argparse
 import datetime
 import os
 import sys
-import time
-import urllib.error
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from auto_fix_qa import query_paper_pages, api_post
-import notion_retry
+from auto_fix_qa import query_paper_pages
+import notion_api
 from strip_backmatter import strip_backmatter
 from clean_source_urls import clean_page
 from wrap_math import wrap_math_page
@@ -79,39 +77,6 @@ from extract_pdf_media import heal_pdf_media
 import page_kind
 from heal_verify import heal_verify
 from link_references import heal_references
-
-
-# Sends the DB query may make in all before its failure is final, whatever mix
-# of 429s, 5xx and dropped connections it meets. One failed query aborts every
-# paper healer for the cycle, so it gets a longer ladder than a single page's
-# request: six sends wait 1+2+4+8+16 s, which outlasts the ~20 s episode this
-# query used to survive, where the shared four give up after 7 s. A Retry-After
-# can stretch a wait to 30 s.
-QUERY_ATTEMPTS = 6
-
-
-def _post_retry(path, body):
-    """api_post, retrying a 429, a 5xx and a dropped connection alike.
-
-    This runs unattended on a 5-minute timer, so a transient failure during the
-    DB query must not abort the whole run. Every failure spends one of the same
-    `QUERY_ATTEMPTS` sends, judged and spaced by `notion_retry`. With a ladder
-    inside `api_post` as well, each dropped connection started that ladder
-    again, and 502s alternating with timeouts came to 30 sends.
-    """
-    for attempt in range(1, QUERY_ATTEMPTS + 1):
-        try:
-            return api_post(path, body, attempts=1)
-        except urllib.error.HTTPError as err:  # A URLError: name it first.
-            if not notion_retry.should_retry(err, attempt, QUERY_ATTEMPTS):
-                raise
-            wait = notion_retry.retry_delay(err, attempt)
-        except (urllib.error.URLError, TimeoutError, OSError) as err:
-            if attempt == QUERY_ATTEMPTS:
-                raise
-            wait = notion_retry.retry_delay(err, attempt)
-        time.sleep(wait)
-    raise RuntimeError("unreachable")  # The loop either returns or raises.
 
 
 # A page the agent is still writing must be left alone. Every healer here appends
@@ -145,20 +110,11 @@ def query_recent_pages(hours):
         sys.exit("NOTION_RESEARCH_DB not set")
     since = (datetime.datetime.now(datetime.timezone.utc)
              - datetime.timedelta(hours=hours)).replace(microsecond=0).isoformat()
-    out, cur = [], None
-    while True:
-        body = {"page_size": 100,
-                "filter": {"timestamp": "last_edited_time",
-                           "last_edited_time": {"on_or_after": since}},
-                "sorts": [{"timestamp": "last_edited_time", "direction": "descending"}]}
-        if cur:
-            body["start_cursor"] = cur
-        d = _post_retry(f"/databases/{db}/query", body)
-        out.extend(p["id"] for p in d["results"] if _is_quiescent(p))
-        if d.get("has_more"):
-            cur = d["next_cursor"]
-        else:
-            return out
+    pages = notion_api.query(
+        db, [{"timestamp": "last_edited_time", "direction": "descending"}],
+        {"timestamp": "last_edited_time",
+         "last_edited_time": {"on_or_after": since}})
+    return [p["id"] for p in pages if _is_quiescent(p)]
 
 
 SKIP_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "heal_skip.txt")
@@ -187,11 +143,6 @@ def _skipped_pages() -> set:
     return out
 
 
-def _page(pid):
-    from translate_fulltext import notion
-    return notion("GET", f"/pages/{pid}")
-
-
 def heal(pages, apply):
     healed = 0
     skip = _skipped_pages()
@@ -202,8 +153,8 @@ def heal(pages, apply):
         # A lecture page shares the DB with the papers; every repair below
         # assumes a paper, and on one of those it is damage.
         try:
-            kind = _page(pid)
-        except Exception as e:
+            kind = notion_api.page(pid)
+        except notion_api.NotionError as e:
             print(f"  {pid}: page read error {type(e).__name__}: {e}", file=sys.stderr)
             continue
         if not page_kind.is_paper(kind):

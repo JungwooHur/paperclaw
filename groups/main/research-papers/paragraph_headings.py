@@ -201,13 +201,10 @@ def promote(block: dict):
 
 def heal_run_in(page_id: str, apply: bool = False) -> dict:
     """Split every run-in title on a page. Run by hand; see `main` below."""
-    import time
-
+    import notion_api
     import reference_section
-    import verify_sections as vs
-    from translate_fulltext import notion
 
-    blocks = vs.fetch_blocks(page_id)
+    blocks = notion_api.children(page_id)
     rep = {"page": page_id, "split": 0}
     for block in reference_section.body_blocks(blocks):
         pair = split_run_in(block)
@@ -218,10 +215,8 @@ def heal_run_in(page_id: str, apply: bool = False) -> dict:
             raise ValueError(f"text would change in {block['id']}; refusing")
         rep["split"] += 1
         if apply:
-            notion("PATCH", f"/blocks/{page_id}/children",
-                   {"children": [head, body], "after": block["id"]})
-            notion("PATCH", f"/blocks/{block['id']}", {"archived": True})
-            time.sleep(0.45)
+            notion_api.append(page_id, [head, body], after=block["id"])
+            notion_api.archive_block(block["id"])
     return rep
 
 

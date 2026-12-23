@@ -245,6 +245,161 @@ nothing reads the budget.
   `backing off` lines before suspecting the sweeper.**
 - Whether a service restart orphaned it: [the bot's units README](../../../systemd/README.md#whatsapp-watchdog).
 
+## Calling Notion
+
+A script reaches Notion through `notion_api` (standard library only) by naming
+an operation; it builds no request and never sleeps between requests. Scripts
+not yet moved still use the shared reader and writer (`auto_save_qa.api_get`,
+`translate_fulltext.notion`) and `notion_retry`; a moved script uses neither.
+The token is read from `NOTION_TOKEN` at each send (missing: `RuntimeError`
+naming it); the API version is `notion_api.VERSION`, `2022-06-28`.
+
+| Operation | Sent again after a server error or a lost answer |
+|---|---|
+| `children(block_id)`: every child of a page or block, read to the end | yes |
+| `block(block_id)`, `page(page_id)`, `me()` | yes |
+| `query(database_id, sorts, filter=None)`: every page, read to the end | yes |
+| `update_block(block_id, fields)`, `archive_block(block_id)`, `delete_block(block_id)` | yes |
+| `update_page(page_id, properties)`, `archive_page(page_id)` | yes |
+| `append(parent_id, children, after=None)`: returns the blocks created | no |
+| `create_page(parent, properties, children=None)` | no |
+| `start_upload(filename, content_type)`: returns the upload; the file goes to its `upload_url` | no |
+
+- **The retry rule.** A rate limit (429) is always sent again, after the
+  server's `Retry-After` (doubling when it states none, or no finite number of
+  at least 0). A 5xx, a dropped connection or a timeout (an error answer's body
+  lost while read included) is sent again for an operation marked yes;
+  for one marked no it raises `OutcomeUnknown`: the write may have applied, and
+  it is never sent again. Any other status raises `Refused` at once.
+- **An archive sent again.** Notion refuses an archive or delete of what is
+  already archived, block or page (400 `validation_error`, `Can't edit block
+  that is archived. You must unarchive the block before editing.`). So an
+  `archive_block`, `delete_block` or `archive_page` sent again after a 5xx or a
+  lost answer and refused that way completes: the earlier send landed. Refused
+  that way at its first send, or after rate limits only, it raises `Refused`.
+  The three return nothing.
+- **The bounds.** A request is sent at most 6 times. The waits between sends
+  are 1, 2, 4, 8 and 16 s, or the stated `Retry-After`, and never over 30 s.
+  Each send waits at most 30 s for an answer.
+- **Who paces.** The client keeps 0.34 s between the starts of two sends in one
+  process. Nothing spaces requests across processes.
+- **Errors.** Every failure is a `notion_api.NotionError`. `Refused`: Notion
+  answered an error status, either at once or to all 6 sends; it carries
+  `status`, Notion's `code` and `message`, and reads
+  `METHOD path -> HTTP status code: message`. `NoResponse`: the last of the 6
+  sends got no answer. A failed `append` carries `landed`, the children created
+  before the failure, also at the end of its text.
+- **A query takes a required sort.** `sorts` is Notion's sort list, at least one
+  (an empty one raises `ValueError`): read without one, a large database ends
+  near 300 rows with no sign of more.
+- **An append** takes any number of children and sends them in order, 100 to a
+  request, each request after the last block the one before created. It can
+  carry children two levels below each appended block (a callout holding a
+  toggle holding its blocks).
+
+What Notion answered at `2022-06-28`:
+
+- **An append after a child** answers the created blocks, then every sibling
+  that follows them; an append at the end answers only the created blocks.
+  `append` returns only the created ones.
+- **A page is archived only through the pages endpoint.** `PATCH
+  /blocks/<page id>` is refused (400 `validation_error`), a child page's id
+  included: use `archive_page`, after which the page reads back `archived`
+  and `in_trash` true, and `update_page` for properties.
+- **What is archived takes no write.** An update, archive or delete of an
+  archived block or page is refused (400 `validation_error`, the message
+  quoted above); the children of an archived page are 404 `object_not_found`;
+  an append after an archived sibling is taken.
+- **Refused**, as 400 `validation_error` with a message naming the place
+  (``body failed validation: body.children[0].paragraph.rich_text.length
+  should be ≤ `100`, instead was `101`.``): more than 100 elements in one array
+  (children, rich text), and over 2,000 characters in a text content or in an
+  inline equation's expression (`...rich_text[0].equation.expression.length`).
+  A refused request changes nothing.
+- **An equation block of any length is taken** and read back whole, although
+  the API reference states a limit of 1,000. An inline equation (a rich-text
+  span) is not: it is refused over 2,000 characters, as above.
+- **Adjacent text spans with the same annotations and no link read back as
+  one**, in the append's answer too: a block can read back with fewer rich-text
+  elements than were written, so compare text, not span counts.
+
+### Testing a script on the in-memory page
+
+`tests/in_memory_page.py` holds `InMemoryPage`, a transport for `notion_api`
+that answers each request as Notion does, so the client's retry, paging,
+batching and spacing run for real above it. The `in_memory_page` fixture
+(`tests/conftest.py`) installs one and skips the client's waits:
+
+```python
+def test_a_repair_drops_the_second_block(in_memory_page):
+    page = in_memory_page([para(text("a")), para(text("b"))])
+    my_repair(page.page_id, apply=True)
+    assert texts(notion_api.children(page.page_id)) == ["a"]
+```
+
+The page's blocks are given as Notion takes them in a write, nested children
+inside the type object (`{"toggle": {"rich_text": [...], "children": [...]}}`);
+`para`, `text`, `plain` and `texts` are helpers of `tests/in_memory_page.py`,
+beside `InMemoryPage`.
+A block given with its own `id` is held as Notion reads it, of any kind (a
+`column_list`, a `table`, a bookmark, an image hosted as a `file`), its nested
+children inside the type object too; `in_memory_page(blocks, properties=...)`
+gives the page's properties, of any type, as Notion reads them. Scripts only
+read such content.
+
+- Assert on the page it leaves (read back through `notion_api`), the value
+  returned or the error raised, never on the order of requests.
+- `page.fail_next(kind, applied=False)` makes the next request fail as
+  `"rate_limit"` (429 with a stated wait, never applied), `"server_error"`
+  (503) or `"dropped"` (no answer); `applied=True` applies it first.
+  `page.fail_next_append(kind, applied=False)` fails the next append alike,
+  answering the requests before it. An `append` failed so raises
+  `OutcomeUnknown`, with its blocks absent or present.
+- It refuses as Notion does, with `Refused`: the limits above, a page
+  updated through the blocks endpoint, a write to an archived block or page,
+  an `after` that is not a child, an image whose upload was never sent
+  (`page.finish_upload(upload_id)` sends it), an unknown property; an unknown
+  id and the children of an archived page are 404 `object_not_found`. An
+  unarchive raises `NotImplementedError`.
+- It takes an id with or without dashes, in a path and in a body, as Notion
+  does, and answers it with dashes.
+- It writes what the probe uses: paragraphs, headings 1 to 3, bulleted and
+  numbered list items, quotes, toggles, callouts, code, equations, dividers
+  and images (uploaded or external) with child pages and databases; title,
+  rich text, URL, number, select and multi-select properties; a filter on a
+  created or edited time `on_or_after`, and sorts by those times. Any other
+  write, or a write to a held block or property of another kind, raises
+  `NotImplementedError`: extend `InMemoryPage`, and keep
+  `tests/test_notion_probe.py` green, which replays the probe on the page and
+  compares each answer's shape (keys, kinds of values, list lengths) with the
+  fixture, `tests/notion_probe.json`.
+- It cannot show what Notion does outside the fixture, the status codes and
+  timing Notion really produces, or rate limiting across processes.
+
+### Recording the fixture again
+
+```bash
+NOTION_TOKEN=... python3 groups/main/research-papers/tools/notion_probe.py --page <scratch-page-id>
+```
+
+- Run by hand, after a change to the probe's operations or to
+  `notion_api.VERSION`; no test, hook or unit runs it. It writes
+  `tests/notion_probe.json` (`--out` elsewhere) and nothing when it fails.
+- It needs one scratch page the integration can edit. It creates a child page
+  there, makes every write inside it (a child database included) and archives
+  it last, even after a failed step, so the scratch page holds nothing it made.
+  When creating its page gets no answer (`OutcomeUnknown`), that page may exist
+  all the same: the failure says so and names its title, `notion_api probe`;
+  archive it by hand. The scratch page's id is never printed or stored.
+- The recording keeps only structure, the kinds of values, the strings under
+  `object`, `type`, `method`, `code`, `status`, `color` and `language`, and the
+  request path and a `validation_error` refusal's message with ids, URLs and
+  times replaced; a rate limit or lost answer the client sent again is left
+  out.
+- Then make the in-memory page agree with every difference
+  `tests/test_notion_probe.py` reports, one at a time; never loosen the
+  comparison.
+
 ## Writing a script or a repair
 
 - **Add the `!` line when you add a script.** `.gitignore` ignores

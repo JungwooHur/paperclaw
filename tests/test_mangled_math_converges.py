@@ -12,13 +12,11 @@ last-edited time, which kept it inside the healer's window. Two causes:
   * No convergence check. A run whose rebuild came back still mangled was
     written anyway. Rewriting it changed nothing except the block ids.
 """
-import copy
-import itertools
-
 import pytest
 
 import heal_mangled_math as hm
 import heal_paper_pages as hp
+import notion_api
 
 
 def text(s):
@@ -77,12 +75,13 @@ class TestTextModeParsesLikeLatex:
     def test_an_unbraced_argument_is_one_token(self, expr):
         assert not hm.is_mangled(with_unit(expr))
 
-    def test_an_unbraced_label_is_not_rebuilt(self, notion_page):
+    def test_an_unbraced_label_is_not_rebuilt(self, in_memory_page):
         # Flagged, its rebuild wrote the equation `2\text` with the label moved
         # into prose: an argument-less command, which renders as an error.
-        page = notion_page([with_unit(r"2\text 초")])
-        hm.heal_page("p", apply=True)
-        assert page.calls == []
+        page = in_memory_page([with_unit(r"2\text 초")])
+        before = snapshot(page)
+        hm.heal_page(page.page_id, apply=True)
+        assert snapshot(page) == before
 
     def test_only_that_one_token_is_text(self):
         assert hm.is_mangled(with_unit(r"2\text 초 동안"))
@@ -136,55 +135,29 @@ class TestMalformedGroupsDoNotCrash:
 
 # --- heal_page against a fake Notion -----------------------------------------
 
-class FakePage:
-    """The page's top-level blocks, kept the way Notion would after each write."""
-
-    def __init__(self, blocks):
-        self._ids = (f"b{i}" for i in itertools.count())
-        self.blocks = [dict(copy.deepcopy(b), id=next(self._ids)) for b in blocks]
-        self.calls = []
-
-    def fetch(self, page_id):
-        return [b for b in self.blocks if not b.get("archived")]
-
-    def stored(self, child):
-        """A written child as a later read returns it: an id, plain_text."""
-        b = dict(copy.deepcopy(child), id=next(self._ids))
-        for s in (b.get(b["type"]) or {}).get("rich_text", []):
-            s["plain_text"] = (s["equation"]["expression"]
-                               if s["type"] == "equation" else s["text"]["content"])
-        return b
-
-    def notion(self, method, path, body=None, **_):
-        self.calls.append((method, path, copy.deepcopy(body)))
-        if path.endswith("/children"):
-            at = next(i for i, b in enumerate(self.blocks)
-                      if b["id"] == body["after"])
-            self.blocks[at + 1:at + 1] = [self.stored(c) for c in body["children"]]
-        elif body.get("archived"):
-            bid = path.rsplit("/", 1)[1]
-            next(b for b in self.blocks if b["id"] == bid)["archived"] = True
-        return {}
-
-    def written(self):
-        return [self.stored(c) for _, path, body in self.calls
-                if path.endswith("/children") for c in body["children"]]
+def ids(page):
+    """The ids of the page's blocks, in order."""
+    return [b["id"] for b in notion_api.children(page.page_id)]
 
 
-@pytest.fixture
-def notion_page(monkeypatch):
-    """Install a FakePage holding BLOCKS as the page heal_page reads and writes."""
-    import translate_fulltext
-    import verify_sections
+def snapshot(page):
+    """Every block of the page as Notion reads it."""
+    return notion_api.children(page.page_id)
 
-    monkeypatch.setattr("time.sleep", lambda s: None)
 
-    def install(blocks):
-        page = FakePage(blocks)
-        monkeypatch.setattr(verify_sections, "fetch_blocks", page.fetch)
-        monkeypatch.setattr(translate_fulltext, "notion", page.notion)
-        return page
-    return install
+def written(page, before):
+    """The page's blocks that are not among the ids `before`."""
+    return [b for b in notion_api.children(page.page_id)
+            if b["id"] not in before]
+
+
+def archived(page, before):
+    """The ids of `before` that the page does not hold."""
+    return set(before) - set(ids(page))
+
+
+def plain(block):
+    return "".join(s["plain_text"] for s in block[block["type"]]["rich_text"])
 
 
 # A swapped parse spread over two blocks Notion split, with a unit label inside
@@ -211,87 +184,104 @@ MIXED = GENUINE[:3] + [para(text("중간 문단입니다.")), TEMPLATE, GENUINE[
 
 class TestTheRepairConverges:
 
-    def test_the_genuine_run_is_repaired(self, notion_page):
-        page = notion_page(GENUINE)
-        rep = hm.heal_page("p", apply=True)
+    def test_the_genuine_run_is_repaired(self, in_memory_page):
+        page = in_memory_page(GENUINE)
+        rep = hm.heal_page(page.page_id, apply=True)
         assert rep["mangled_blocks"] == 2 and rep["new_blocks"] > 0
-        assert not any(hm.is_mangled(b) for b in page.fetch("p"))
+        assert not any(hm.is_mangled(b)
+                       for b in notion_api.children(page.page_id))
 
-    def test_a_second_pass_writes_nothing(self, notion_page):
-        page = notion_page(GENUINE)
-        hm.heal_page("p", apply=True)
-        assert page.calls, "the first pass must have repaired something"
-        page.calls.clear()
-        rep = hm.heal_page("p", apply=True)
-        assert page.calls == []
+    def test_the_rebuild_takes_the_runs_place(self, in_memory_page):
+        page = in_memory_page(GENUINE)
+        rep = hm.heal_page(page.page_id, apply=True)
+        blocks = notion_api.children(page.page_id)
+        assert len(blocks) == 2 + rep["new_blocks"]
+        assert (plain(blocks[0]), plain(blocks[-1])) == (
+            "서론 문단입니다.", "결론 문단입니다.")
+
+    def test_a_second_pass_writes_nothing(self, in_memory_page):
+        page = in_memory_page(GENUINE)
+        hm.heal_page(page.page_id, apply=True)
+        before = snapshot(page)
+        rep = hm.heal_page(page.page_id, apply=True)
+        assert snapshot(page) == before
         assert rep["mangled_blocks"] == 0 and rep["new_blocks"] == 0
 
-    def test_insert_comes_before_archive(self, notion_page):
-        page = notion_page(GENUINE)
-        hm.heal_page("p", apply=True)
-        kinds = ["insert" if p.endswith("/children") else "archive"
-                 for _, p, _ in page.calls]
-        assert kinds == ["insert", "archive", "archive"]
+    @pytest.mark.parametrize("applied", [False, True])
+    def test_a_lost_insert_archives_nothing(self, in_memory_page, applied):
+        page = in_memory_page(GENUINE)
+        before = ids(page)
+        page.fail_next_append("dropped", applied=applied)
+        with pytest.raises(notion_api.OutcomeUnknown):
+            hm.heal_page(page.page_id, apply=True)
+        assert archived(page, before) == set()
 
-    def test_a_page_of_unit_labels_is_left_alone(self, notion_page):
-        page = notion_page([with_unit(e) for e in UNIT_LABELS])
-        rep = hm.heal_page("p", apply=True)
-        assert page.calls == [] and rep["mangled_blocks"] == 0
+    def test_a_page_of_unit_labels_is_left_alone(self, in_memory_page):
+        page = in_memory_page([with_unit(e) for e in UNIT_LABELS])
+        before = snapshot(page)
+        rep = hm.heal_page(page.page_id, apply=True)
+        assert snapshot(page) == before and rep["mangled_blocks"] == 0
 
 
 class TestARunThatCannotConvergeIsNotWritten:
 
     @pytest.mark.parametrize("apply", [False, True])
-    def test_the_template_is_reported_and_untouched(self, notion_page, apply):
-        page = notion_page([para(text("앞 문단.")), TEMPLATE])
-        rep = hm.heal_page("p", apply=apply)
+    def test_the_template_is_reported_and_untouched(self, in_memory_page,
+                                                    apply):
+        page = in_memory_page([para(text("앞 문단.")), TEMPLATE])
+        before = snapshot(page)
+        rep = hm.heal_page(page.page_id, apply=apply)
         assert rep["unconverged"] == 1
-        assert page.calls == []
+        assert snapshot(page) == before
         assert rep["mangled_blocks"] == 0 and rep["new_blocks"] == 0
         assert [r["blocks"] for r in rep["runs"] if r["unconverged"]] == [[1]]
 
-    def test_a_stuck_run_names_its_blocks_by_id(self, notion_page):
+    def test_a_stuck_run_names_its_blocks_by_id(self, in_memory_page):
         # Positions shift whenever a block above is inserted or archived; the
         # id is what a hand edit can be aimed at.
-        notion_page([para(text("앞 문단.")), TEMPLATE])
-        rep = hm.heal_page("p")
-        assert [r["ids"] for r in rep["runs"] if r["unconverged"]] == [["b1"]]
+        page = in_memory_page([para(text("앞 문단.")), TEMPLATE])
+        rep = hm.heal_page(page.page_id)
+        assert [r["ids"] for r in rep["runs"] if r["unconverged"]] == [
+            ids(page)[1:]]
 
-    def test_the_other_runs_are_still_repaired(self, notion_page):
-        page = notion_page(MIXED)
-        rep = hm.heal_page("p", apply=True)
+    def test_the_other_runs_are_still_repaired(self, in_memory_page):
+        page = in_memory_page(MIXED)
+        before = ids(page)
+        rep = hm.heal_page(page.page_id, apply=True)
         assert rep["unconverged"] == 1 and rep["mangled_blocks"] == 2
-        archived = {p.rsplit("/", 1)[1] for _, p, b in page.calls
-                    if b.get("archived")}
-        assert archived == {"b1", "b2"}           # never the template, b4
+        assert archived(page, before) == {before[1], before[2]}  # never the template
 
-    def test_mangled_counts_only_what_was_written(self, notion_page):
-        page = notion_page(MIXED)
-        rep = hm.heal_page("p", apply=True)
-        assert rep["new_blocks"] == len(page.written())
+    def test_mangled_counts_only_what_was_written(self, in_memory_page):
+        page = in_memory_page(MIXED)
+        before = ids(page)
+        rep = hm.heal_page(page.page_id, apply=True)
+        assert rep["new_blocks"] == len(written(page, before))
 
-    def test_dry_run_reports_what_apply_does(self, notion_page):
-        notion_page(MIXED)
-        dry = hm.heal_page("p", apply=False)
-        notion_page(MIXED)
-        assert hm.heal_page("p", apply=True) == dry
+    def test_dry_run_reports_what_apply_does(self, in_memory_page):
+        page = in_memory_page(MIXED)
+        dry = hm.heal_page(page.page_id, apply=False)
+        page = in_memory_page(MIXED)
+        assert hm.heal_page(page.page_id, apply=True) == dry
 
 
 class TestNothingWrittenWouldBeFlaggedAgain:
 
     @pytest.mark.parametrize("blocks", [GENUINE, MIXED, [TEMPLATE] + GENUINE],
                              ids=["genuine", "mixed", "template-first"])
-    def test_every_written_block_is_clean(self, notion_page, blocks):
-        page = notion_page(blocks)
-        hm.heal_page("p", apply=True)
-        assert page.written(), "the fixture must exercise a write"
-        assert not [b for b in page.written() if hm.is_mangled(b)]
+    def test_every_written_block_is_clean(self, in_memory_page, blocks):
+        page = in_memory_page(blocks)
+        before = ids(page)
+        hm.heal_page(page.page_id, apply=True)
+        new = written(page, before)
+        assert new, "the fixture must exercise a write"
+        assert not [b for b in new if hm.is_mangled(b)]
 
 
 class TestAStuckRunIsVisibleInTheJournal:
 
-    def test_the_healer_names_the_stuck_blocks(self, monkeypatch, capsys):
-        monkeypatch.setattr(hp, "_page", lambda pid: {"id": pid, "properties": {}})
+    def test_the_healer_names_the_stuck_blocks(self, in_memory_page, monkeypatch,
+                                               capsys):
+        pid = in_memory_page().page_id
         monkeypatch.setattr(hp, "_skipped_pages", lambda: set())
         for name in ("strip_furniture", "strip_backmatter", "clean_page",
                      "wrap_math_page", "heal_equations", "heal_fences",
@@ -302,10 +292,10 @@ class TestAStuckRunIsVisibleInTheJournal:
             "new_blocks": 0, "unconverged": 1,
             "runs": [{"blocks": [7, 8], "ids": ["blk-seven", "blk-eight"],
                       "unconverged": True}]})
-        hp.heal(["pg"], apply=True)
+        hp.heal([pid], apply=True)
         out = capsys.readouterr()
         stuck = [ln for ln in out.err.splitlines()
-                 if "pg:" in ln and "MANGLED-MATH" in ln]
+                 if f"{pid}:" in ln and "MANGLED-MATH" in ln]
         assert len(stuck) == 1
         assert "blk-seven" in stuck[0] and "blk-eight" in stuck[0]
         # Nothing was written, so the page is not counted as healed.
@@ -335,15 +325,17 @@ class TestAKoreanGlossStaysProse:
         assert (hm._balance_dollar_runs(r"$\Theta_q(\mathbf{x}_q$, m) - ")
                 == r"$\Theta_q(\mathbf{x}_q, m)$ - ")
 
-    def test_a_run_with_a_gloss_is_repaired_and_stays_repaired(self, notion_page):
-        page = notion_page([para(text("서론 문단입니다.")), GENUINE[1]] + GLOSSED
-                           + [para(text("결론 문단입니다."))])
-        rep = hm.heal_page("p", apply=True)
+    def test_a_run_with_a_gloss_is_repaired_and_stays_repaired(
+            self, in_memory_page):
+        page = in_memory_page([para(text("서론 문단입니다.")), GENUINE[1]]
+                              + GLOSSED + [para(text("결론 문단입니다."))])
+        rep = hm.heal_page(page.page_id, apply=True)
         assert rep["unconverged"] == 0 and rep["mangled_blocks"] == 3
-        assert not any(hm.is_mangled(b) for b in page.fetch("p"))
-        page.calls.clear()
-        hm.heal_page("p", apply=True)
-        assert page.calls == []
+        assert not any(hm.is_mangled(b)
+                       for b in notion_api.children(page.page_id))
+        before = snapshot(page)
+        hm.heal_page(page.page_id, apply=True)
+        assert snapshot(page) == before
 
 
 # A swapped block whose rebuild cannot converge: a Korean subscript outside text
@@ -351,42 +343,43 @@ class TestAKoreanGlossStaysProse:
 SUBSCRIPT = para(eq("손실 함수 "), text(r"\mathcal{L}_{총}"), eq("는 다음과 같다 "))
 
 
-def archived_ids(page):
-    return {p.rsplit("/", 1)[1] for _, p, b in page.calls if b.get("archived")}
-
-
 class TestOneStuckBlockDoesNotHoldBackItsRun:
     """Consecutive mangled blocks are joined into one run, so a single block that
     cannot converge used to leave every block beside it unrepaired."""
 
-    def test_soup_beside_the_template_is_still_repaired(self, notion_page):
-        page = notion_page([para(text("앞 문단.")), GENUINE[1], GENUINE[2],
-                            TEMPLATE, para(text("끝 문단."))])
-        rep = hm.heal_page("p", apply=True)
+    def test_soup_beside_the_template_is_still_repaired(self, in_memory_page):
+        page = in_memory_page([para(text("앞 문단.")), GENUINE[1], GENUINE[2],
+                               TEMPLATE, para(text("끝 문단."))])
+        before = ids(page)
+        rep = hm.heal_page(page.page_id, apply=True)
         assert rep["mangled_blocks"] == 2 and rep["unconverged"] == 1
-        assert archived_ids(page) == {"b1", "b2"}       # never the template, b3
+        assert archived(page, before) == {before[1], before[2]}  # never the template
         assert [r["blocks"] for r in rep["runs"] if r["unconverged"]] == [[3]]
 
-    def test_a_korean_subscript_block_leaves_only_itself(self, notion_page):
-        page = notion_page([GLOSSED[0], SUBSCRIPT, GLOSSED[1]])
-        rep = hm.heal_page("p", apply=True)
+    def test_a_korean_subscript_block_leaves_only_itself(self,
+                                                         in_memory_page):
+        page = in_memory_page([GLOSSED[0], SUBSCRIPT, GLOSSED[1]])
+        before = ids(page)
+        rep = hm.heal_page(page.page_id, apply=True)
         assert rep["mangled_blocks"] == 2 and rep["unconverged"] == 1
-        assert archived_ids(page) == {"b0", "b2"}
+        assert archived(page, before) == {before[0], before[2]}
         assert [r["blocks"] for r in rep["runs"] if r["unconverged"]] == [[1]]
 
-    def test_the_split_run_converges(self, notion_page):
-        page = notion_page([GENUINE[1], GENUINE[2], TEMPLATE] + GLOSSED)
-        hm.heal_page("p", apply=True)
-        assert page.written(), "the blocks beside the template must be written"
-        assert not [b for b in page.written() if hm.is_mangled(b)]
-        page.calls.clear()
-        rep = hm.heal_page("p", apply=True)
-        assert page.calls == [] and rep["unconverged"] == 1
+    def test_the_split_run_converges(self, in_memory_page):
+        page = in_memory_page([GENUINE[1], GENUINE[2], TEMPLATE] + GLOSSED)
+        before = ids(page)
+        hm.heal_page(page.page_id, apply=True)
+        new = written(page, before)
+        assert new, "the blocks beside the template must be written"
+        assert not [b for b in new if hm.is_mangled(b)]
+        before = snapshot(page)
+        rep = hm.heal_page(page.page_id, apply=True)
+        assert snapshot(page) == before and rep["unconverged"] == 1
 
     @pytest.mark.parametrize("apply", [False, True])
-    def test_dry_run_reports_the_same_split(self, notion_page, apply):
-        notion_page([GLOSSED[0], SUBSCRIPT, GLOSSED[1]])
-        rep = hm.heal_page("p", apply=apply)
+    def test_dry_run_reports_the_same_split(self, in_memory_page, apply):
+        page = in_memory_page([GLOSSED[0], SUBSCRIPT, GLOSSED[1]])
+        rep = hm.heal_page(page.page_id, apply=apply)
         assert [(r["blocks"], r["unconverged"]) for r in rep["runs"]] == [
             ([0], False), ([1], True), ([2], False)]
 
@@ -454,22 +447,25 @@ STRADDLED = {
 class TestACutNeverHalvesAFormula:
 
     @pytest.mark.parametrize("blocks", STRADDLED.values(), ids=STRADDLED.keys())
-    def test_the_straddled_pair_is_left_whole(self, notion_page, blocks):
-        page = notion_page(blocks)
-        rep = hm.heal_page("p", apply=True)
-        assert page.calls == []
+    def test_the_straddled_pair_is_left_whole(self, in_memory_page, blocks):
+        page = in_memory_page(blocks)
+        before = snapshot(page)
+        rep = hm.heal_page(page.page_id, apply=True)
+        assert snapshot(page) == before
         assert [(r["blocks"], r["unconverged"]) for r in rep["runs"]] == [
             ([0, 1], True)]
 
-    def test_a_cut_the_formula_does_not_cross_is_still_made(self, notion_page):
+    def test_a_cut_the_formula_does_not_cross_is_still_made(self,
+                                                            in_memory_page):
         # The same subscript, with the environment whole inside its own block.
-        page = notion_page([
+        page = in_memory_page([
             para(eq("손실 함수 "), text(r"\mathcal{L}_{총}"), eq("는 다음과 같다 ")),
             para(text(ALIGNED_HEAD + ALIGNED_TAIL), eq("이것이 최종 목적 함수이다."))])
-        rep = hm.heal_page("p", apply=True)
+        before = ids(page)
+        rep = hm.heal_page(page.page_id, apply=True)
         assert [(r["blocks"], r["unconverged"]) for r in rep["runs"]] == [
             ([0], True), ([1], False)]
-        assert archived_ids(page) == {"b1"}
+        assert archived(page, before) == {before[1]}
 
 # --- A text-mode argument stays with its command -------------------------------
 
@@ -485,10 +481,11 @@ class TestATextModeArgumentStaysWithItsCommand:
         assert (hm._balance_dollar_runs(r"$d(\text$ 초 동안)로")
                 == r"$d(\text$ 초 동안)로")
 
-    def test_the_rebuilt_equation_keeps_its_argument(self, notion_page):
-        page = notion_page([para(text("지연은 "), eq("각 단계마다 "),
-                                 text(r"d(\text 초)"), eq("로 측정된다 "))])
-        hm.heal_page("p", apply=True)
-        assert [s["equation"]["expression"] for b in page.written()
+    def test_the_rebuilt_equation_keeps_its_argument(self, in_memory_page):
+        page = in_memory_page([para(text("지연은 "), eq("각 단계마다 "),
+                                    text(r"d(\text 초)"), eq("로 측정된다 "))])
+        before = ids(page)
+        hm.heal_page(page.page_id, apply=True)
+        assert [s["equation"]["expression"] for b in written(page, before)
                 for s in b["paragraph"]["rich_text"]
                 if s["type"] == "equation"] == [r"d(\text 초)"]

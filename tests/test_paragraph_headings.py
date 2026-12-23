@@ -6,6 +6,10 @@ whose titles are ordinary paragraphs therefore has NO sections at all — the
 audit reports it as "nothing translated yet" and skips everything, so a page
 holding forty thousand characters and a duplicated half stayed invisible.
 """
+import pytest
+
+import in_memory_page as imp
+import notion_api
 import paragraph_headings as ph
 
 
@@ -235,3 +239,56 @@ class TestARunInTitle:
              "plain_text": ") 본문입니다."},
         ]
         assert ph.split_run_in(block) is None
+
+
+RUN_IN = "Domain knowledge (도메인 지식) 이 시스템은 규칙만 사용합니다."
+
+
+def ids(page):
+    return [b["id"] for b in notion_api.children(page.page_id)]
+
+
+def kinds_and_texts(blocks):
+    return [(b["type"], imp.plain(b)) for b in blocks]
+
+
+class TestSplittingAPage:
+
+    def run_in_page(self, in_memory_page):
+        return in_memory_page([imp.para(imp.text("앞 문단.")),
+                               imp.para(imp.text(RUN_IN)),
+                               imp.para(imp.text("뒤 문단."))])
+
+    def test_the_title_becomes_a_heading_in_place(self, in_memory_page):
+        page = self.run_in_page(in_memory_page)
+        ph.heal_run_in(page.page_id, apply=True)
+        assert kinds_and_texts(notion_api.children(page.page_id)) == [
+            ("paragraph", "앞 문단."),
+            ("heading_3", "Domain knowledge (도메인 지식)"),
+            ("paragraph", "이 시스템은 규칙만 사용합니다."),
+            ("paragraph", "뒤 문단.")]
+
+    def test_it_reports_the_titles_it_split(self, in_memory_page):
+        page = self.run_in_page(in_memory_page)
+        assert ph.heal_run_in(page.page_id, apply=True)["split"] == 1
+
+    def test_a_second_pass_splits_nothing(self, in_memory_page):
+        page = self.run_in_page(in_memory_page)
+        ph.heal_run_in(page.page_id, apply=True)
+        assert ph.heal_run_in(page.page_id, apply=True)["split"] == 0
+
+    @pytest.mark.parametrize("applied", [False, True])
+    def test_a_failed_insert_archives_nothing(self, in_memory_page, applied):
+        page = self.run_in_page(in_memory_page)
+        _, run_in, _ = notion_api.children(page.page_id)
+        page.fail_next_append("dropped", applied=applied)
+        with pytest.raises(notion_api.OutcomeUnknown):
+            ph.heal_run_in(page.page_id, apply=True)
+        assert run_in["id"] in ids(page)
+
+    def test_without_apply_it_reports_and_writes_nothing(self,
+                                                         in_memory_page):
+        page = self.run_in_page(in_memory_page)
+        assert ph.heal_run_in(page.page_id)["split"] == 1
+        assert imp.texts(notion_api.children(page.page_id)) == [
+            "앞 문단.", RUN_IN, "뒤 문단."]

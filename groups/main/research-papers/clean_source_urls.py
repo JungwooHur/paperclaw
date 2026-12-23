@@ -22,12 +22,11 @@ import json
 import os
 import re
 import sys
-import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from translate_fulltext import strip_source_urls, notion
+import notion_api
+from translate_fulltext import strip_source_urls
 import reference_section
-import verify_sections as vs
 
 # block types whose `.rich_text` holds translated body text
 _TEXT_TYPES = ("paragraph", "heading_1", "heading_2", "heading_3", "quote",
@@ -135,20 +134,18 @@ def plan_edits(blocks):
 
 
 def clean_page(page_id, apply=False):
-    blocks = vs.fetch_blocks(page_id)
+    blocks = notion_api.children(page_id)
     rep = {"page": page_id, "scanned": len(blocks), "edited": 0, "archived": 0}
     for b, new_rt in plan_edits(blocks):
         t = b["type"]
         if not new_rt:                            # nothing left -> remove block
             rep["archived"] += 1
             if apply:
-                notion("PATCH", f"/blocks/{b['id']}", {"archived": True})
-                time.sleep(0.35)
+                notion_api.archive_block(b["id"])
         else:
             rep["edited"] += 1
             if apply:
-                notion("PATCH", f"/blocks/{b['id']}", {t: {"rich_text": new_rt}})
-                time.sleep(0.35)
+                notion_api.update_block(b["id"], {t: {"rich_text": new_rt}})
     return rep
 
 
