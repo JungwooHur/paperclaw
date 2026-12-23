@@ -15,7 +15,7 @@ import uuid
 import notion_api
 
 MAX_ARRAY = 100  # Elements of one array in a request.
-MAX_TEXT = 2000  # Characters of one text content or inline equation.
+MAX_TEXT = 2000  # UTF-16 code units of one text content or inline equation.
 DEFAULT_PAGE_SIZE = 100
 
 ANNOTATIONS = {"bold": False, "italic": False, "strikethrough": False,
@@ -594,7 +594,8 @@ def _joinable(span):
 
 def _validate(request, value, where):
     """Refuses, as Notion does, an array over `MAX_ARRAY` elements and a text
-    content or an inline equation's expression over `MAX_TEXT` characters."""
+    content or an inline equation's expression over `MAX_TEXT` UTF-16 code
+    units."""
     if isinstance(value, list):
         _bound(request, where, len(value), MAX_ARRAY)
         for n, item in enumerate(value):
@@ -603,7 +604,7 @@ def _validate(request, value, where):
         for key, item in value.items():
             _validate(request, item, f"{where}.{key}")
     elif isinstance(value, str) and BOUNDED.search(where):
-        _bound(request, where, len(value), MAX_TEXT)
+        _bound(request, where, len(value.encode("utf-16-le")) // 2, MAX_TEXT)
 
 
 def _bound(request, where, length, limit):

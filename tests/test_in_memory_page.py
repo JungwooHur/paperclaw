@@ -10,6 +10,10 @@ def stored(answer):
     return {k: v for k, v in answer.items() if k != "request_id"}
 
 
+# A letter outside the BMP: two UTF-16 code units.
+WIDE = "\U0001d465"
+
+
 def inline(expression):
     return {"type": "equation", "equation": {"expression": expression}}
 
@@ -258,6 +262,16 @@ class TestMergingSpans:
         assert (span["plain_text"], span["annotations"]["bold"]) == ("ab", True)
 
 
+    def test_neighbouring_spans_join_past_two_thousand_characters(
+            self, in_memory_page):
+        page = in_memory_page()
+        notion_api.append(page.page_id, [para(text("x" * 1500),
+                                              text("y" * 1500))])
+        read, = notion_api.children(page.page_id)
+        span, = read["paragraph"]["rich_text"]
+        assert span["plain_text"] == "x" * 1500 + "y" * 1500
+
+
 class TestListings:
 
     def test_a_listing_comes_in_pages_of_the_size_asked_for(self, in_memory_page):
@@ -487,12 +501,26 @@ class TestRefusingWhatNotionRefuses:
             "body.children[0].paragraph.rich_text[0].equation.expression"
             ".length should be ≤ `2000`, instead was `2001`.")
 
+    @pytest.mark.parametrize("span, place", [
+        (text, "text.content"), (inline, "equation.expression")])
+    def test_a_letter_outside_the_bmp_counts_two_units(self, in_memory_page,
+                                                       span, place):
+        page = in_memory_page()
+        with pytest.raises(notion_api.Refused) as err:
+            notion_api.append(page.page_id, [para(span(WIDE * 1001))])
+        assert err.value.message == (
+            "body failed validation: "
+            f"body.children[0].paragraph.rich_text[0].{place}.length "
+            "should be ≤ `2000`, instead was `2002`.")
+
     def test_writes_at_the_limits_are_taken(self, in_memory_page):
         page = in_memory_page()
         notion_api.append(page.page_id, [
             para(*[text("x" * 20)] * 100), para(text("x" * 2000)),
-            para(inline("x" * 2000))])
-        assert texts(notion_api.children(page.page_id))[2] == "x" * 2000
+            para(inline("x" * 2000)), para(text(WIDE * 1000)),
+            para(inline(WIDE * 1000))])
+        assert texts(notion_api.children(page.page_id))[2:] == [
+            "x" * 2000, WIDE * 1000, WIDE * 1000]
 
 
 class TestTakingWhatNotionTakes:

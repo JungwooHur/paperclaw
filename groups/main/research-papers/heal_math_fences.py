@@ -100,7 +100,7 @@ def _swap(block: dict, text: str) -> None:
     if not pid:
         return
     notion_api.append(pid, [{"object": "block", "type": "equation",
-                             "equation": {"expression": text.strip()[:1000]}}],
+                             "equation": {"expression": text.strip()}}],
                       after=block["id"])
     notion_api.archive_block(block["id"])
 
