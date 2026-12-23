@@ -313,15 +313,19 @@ What Notion answered at `2022-06-28`:
 - **Refused**, as 400 `validation_error` with a message naming the place
   (``body failed validation: body.children[0].paragraph.rich_text.length
   should be ≤ `100`, instead was `101`.``): more than 100 elements in one array
-  (children, rich text), and over 2,000 characters in a text content or in an
-  inline equation's expression (`...rich_text[0].equation.expression.length`).
-  A refused request changes nothing.
+  (children, rich text), and over 2,000 UTF-16 code units in a text content or
+  in an inline equation's expression
+  (`...rich_text[0].equation.expression.length`): a letter outside the BMP
+  counts two, so 1,001 of them read ``instead was `2002` ``. A refused request
+  changes nothing.
 - **An equation block of any length is taken** and read back whole, although
   the API reference states a limit of 1,000. An inline equation (a rich-text
-  span) is not: it is refused over 2,000 characters, as above.
+  span) is not: it is refused over 2,000 UTF-16 code units, as above.
 - **Adjacent text spans with the same annotations and no link read back as
-  one**, in the append's answer too: a block can read back with fewer rich-text
-  elements than were written, so compare text, not span counts.
+  one**, in the append's answer too, even past 2,000 characters (1,500 + 1,500
+  read back as one span of 3,000): a block can read back with fewer rich-text
+  elements than were written, and with a span longer than a write takes, so
+  compare text, not span counts.
 
 ### Testing a script on the in-memory page
 
@@ -431,6 +435,10 @@ NOTION_TOKEN=... python3 groups/main/research-papers/tools/notion_probe.py --pag
   (`(?<![A-Za-z0-9])kw(?![A-Za-z0-9])`), or a longer number (`(?![0-9])`).
 - **Fix a converter defect in the converter** (`save_qa_callout._MATH`), not only in
   the healers — otherwise every new translation re-creates the damage.
+- **`build_answer_blocks` cuts no equation in a paragraph**: an equation block
+  is whole at any length, and an inline formula over 2,000 UTF-16 code units
+  stays text with its delimiters. Headings, list items and quotes are still cut
+  at 2,000 characters.
 - **A 400 from Notion is always specific — never let it reach you as "Bad
   Request".** Its body names the exact block and rule
   (`body.children[84].paragraph.rich_text.length should be ≤ 100`), so a raised

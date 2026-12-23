@@ -219,6 +219,9 @@ def find_after_for_section(blocks: list[dict], section_query: str) -> str | None
 
 
 def chunks(text: str, limit: int = 1900) -> list[str]:
+    """`text` in pieces of at most `limit` characters, cut at a paragraph break
+    or a space, never inside a `_MATH` run: before the run, or after it when it
+    opens the text. A piece holding one run alone may pass `limit`."""
     out = []
     while len(text) > limit:
         cut = text.rfind("\n\n", 0, limit)
@@ -226,6 +229,10 @@ def chunks(text: str, limit: int = 1900) -> list[str]:
             cut = text.rfind(" ", 0, limit)
         if cut <= 0:
             cut = limit
+        run = next((m for m in _MATH.finditer(text)
+                    if m.start() < cut < m.end()), None)
+        if run:
+            cut = run.start() or run.end()
         out.append(text[:cut].rstrip())
         text = text[cut:].lstrip()
     if text:
@@ -309,25 +316,56 @@ _MATH = re.compile(
     r"|\\{1,2}\((?P<inlb>.+?)\\{1,2}\)",              # \( ... \)  /  \\( ... \\)
     re.DOTALL)
 
+# UTF-16 code units Notion takes in one text content or inline equation's
+# expression: the most in any span `_math_and_text` emits.
+INLINE_SPAN_MAX_UTF16 = 2000
+
+
+def _utf16_len(text: str) -> int:
+    """The length of `text` in UTF-16 code units."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _utf16_pieces(text: str, limit: int) -> list[str]:
+    """`text` in consecutive pieces of at most `limit` UTF-16 code units, none
+    splitting a character; none for empty text."""
+    out, start, size = [], 0, 0
+    for i, ch in enumerate(text):
+        width = 2 if ord(ch) > 0xFFFF else 1
+        if size + width > limit:
+            out.append(text[start:i])
+            start, size = i, 0
+        size += width
+    return out + [text[start:]] if text else out
+
+
+def _text_spans(text: str, ann: dict) -> list[dict]:
+    """Text spans holding `text` whole with `ann`, each at most
+    INLINE_SPAN_MAX_UTF16 code units."""
+    return [{"type": "text", "text": {"content": piece}, **ann}
+            for piece in _utf16_pieces(text, INLINE_SPAN_MAX_UTF16)]
+
 
 def _math_and_text(text: str, bold: bool) -> list[dict]:
-    """Split one (optionally bold) run into inline equation objects + text, dropping
-    stray unbalanced '$'. The bold annotation carries onto equations too, so a bold
-    run that contains math stays fully bold."""
+    """Split one (optionally bold) run into inline equation objects + text spans,
+    dropping stray unbalanced '$', with no text cut. An expression over
+    INLINE_SPAN_MAX_UTF16 code units stays text as the run had it, delimiters
+    included. The bold annotation carries onto equations too, so a bold run that
+    contains math stays fully bold."""
     ann = {"annotations": {"bold": True}} if bold else {}
     out: list[dict] = []
     pos = 0
     for m in _MATH.finditer(text):
         pre = text[pos:m.start()].replace("$", "")
-        if pre:
-            out.append({"type": "text", "text": {"content": pre[:2000]}, **ann})
+        out.extend(_text_spans(pre, ann))
         expr = next(g for g in m.groups() if g is not None).strip()
-        if expr:
-            out.append({"type": "equation", "equation": {"expression": expr[:1000]}, **ann})
+        if _utf16_len(expr) > INLINE_SPAN_MAX_UTF16:
+            out.extend(_text_spans(m.group(0), ann))
+        elif expr:
+            out.append({"type": "equation", "equation": {"expression": expr}, **ann})
         pos = m.end()
     tail = text[pos:].replace("$", "")
-    if tail:
-        out.append({"type": "text", "text": {"content": tail[:2000]}, **ann})
+    out.extend(_text_spans(tail, ann))
     return out
 
 
@@ -391,7 +429,7 @@ def _prose_paragraphs(text: str) -> list[dict]:
         expr = (m.group(1) or m.group(2) or "").strip()
         if expr:
             out.append({"object": "block", "type": "equation",
-                        "equation": {"expression": expr[:1000]}})
+                        "equation": {"expression": expr}})
         pos = m.end()
     tail = text[pos:].strip()
     if tail:
@@ -586,7 +624,7 @@ def build_answer_blocks(answer_md: str) -> list[dict]:
         lang, body = m.group(1), m.group(2)
         if is_formula_fence(lang, body):
             blocks.append({"object": "block", "type": "equation",
-                           "equation": {"expression": body.strip()[:1000]}})
+                           "equation": {"expression": body.strip()}})
         else:
             blocks.append(_code_block(body, lang))
         pos = m.end()

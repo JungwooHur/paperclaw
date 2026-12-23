@@ -288,7 +288,7 @@ def heal_page(page_id: str, apply: bool = False) -> dict:
             for kind, c in parts:
                 if kind == "equation":
                     children.append({"object": "block", "type": "equation",
-                                     "equation": {"expression": c[:1000]}})
+                                     "equation": {"expression": c}})
                 else:
                     children.append({"object": "block", "type": "paragraph",
                                      "paragraph": {"rich_text": _inline_rich_text(c)}})
