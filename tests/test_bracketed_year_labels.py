@@ -18,6 +18,7 @@ import time
 
 import extract_paper_figures as ef
 import link_references as lr
+import notion_api
 import reference_section as rs
 import strip_backmatter as sb
 
@@ -101,6 +102,15 @@ class FakeNotion:
             target.update(body)
         return target
 
+    def send(self, method, path, body):
+        """Answers the back-matter repair's requests through `notion_api`."""
+        if method == "GET" and path.split("?")[0].endswith("/children"):
+            return {"results": self.live(), "has_more": False,
+                    "next_cursor": None}
+        if method == "PATCH" and body == {"archived": True}:
+            return self.api(method, path, body)
+        raise NotImplementedError(f"FakeNotion does not answer {method} {path}")
+
 
 def written_entries(monkeypatch, entries):
     """The paragraph text `inject_references` writes for each entry."""
@@ -137,14 +147,16 @@ class TestTheBoundarySeesTheList:
         page += [block(f"e{i}", "paragraph", t) for i, t in enumerate(texts)]
         assert rs.list_spans(page) == [(4, 8)]
 
-    def test_back_matter_stripping_leaves_it_alone(self, monkeypatch):
+    def test_back_matter_stripping_leaves_it_alone(self, monkeypatch,
+                                                   in_memory_page):
         texts = written_entries(monkeypatch, lr.parse_bibliography(NATBIB))
-        fake = FakeNotion(body() + [block("ref", "heading_1", "References")]
-                          + [block(f"e{i}", "paragraph", t) for i, t in enumerate(texts)])
-        monkeypatch.setattr(sb, "fetch_blocks", fake.live)
-        monkeypatch.setattr(sb, "_api", fake.api)
-        report = sb.strip_backmatter("page", apply=True)
+        page = in_memory_page(
+            [{k: v for k, v in b.items() if k != "id"}
+             for b in body() + [block("ref", "heading_1", "References")]
+             + [block(f"e{i}", "paragraph", t) for i, t in enumerate(texts)]])
+        report = sb.strip_backmatter(page.page_id, apply=True)
         assert (report["backmatter_from"], report["archived"]) == (None, 0)
+        assert len(notion_api.children(page.page_id)) == 16
 
 
 class TestTheGuardsStillHold:
@@ -192,8 +204,7 @@ NOW = "2099-01-01T00:00:00.000Z"    # never older than the healer's age gate
 def wire(monkeypatch, fake, html):
     """Point both healers at `fake`, and the source fetch at `html`."""
     monkeypatch.setattr(time, "sleep", lambda _s: None)
-    monkeypatch.setattr(sb, "fetch_blocks", fake.live)
-    monkeypatch.setattr(sb, "_api", fake.api)
+    monkeypatch.setattr(notion_api, "transport", fake)
     monkeypatch.setattr(lr.vs, "fetch_blocks", fake.live)
     monkeypatch.setattr(lr, "notion", fake.api)
     monkeypatch.setattr(ef, "arxiv_id_from_page", lambda _p: "2401.12345")

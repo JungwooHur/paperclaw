@@ -48,6 +48,7 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import notion_api  # noqa: E402
 
 KOREAN = re.compile(r"[가-힣]")
 # Display environments, including one left unterminated by a truncated translation.
@@ -257,12 +258,9 @@ def _converging_pieces(run: list, converges, separable) -> list:
 
 
 def heal_page(page_id: str, apply: bool = False) -> dict:
-    import time
-    import verify_sections as vs
-    from translate_fulltext import notion
     from save_qa_callout import _inline_rich_text
 
-    blocks = vs.fetch_blocks(page_id)
+    blocks = notion_api.children(page_id)
     rep = {"page": page_id, "mangled_blocks": 0, "new_blocks": 0,
            "truncated_runs": 0, "unconverged": 0, "runs": []}
 
@@ -336,12 +334,9 @@ def heal_page(page_id: str, apply: bool = False) -> dict:
                 continue
             # insert after the piece, then archive the originals — never the other
             # way round, so a failed insert can't leave the section empty.
-            notion("PATCH", f"/blocks/{page_id}/children",
-                   {"children": children, "after": blocks[piece[-1]]["id"]})
-            time.sleep(0.4)
+            notion_api.append(page_id, children, after=blocks[piece[-1]]["id"])
             for i in piece:
-                notion("PATCH", f"/blocks/{blocks[i]['id']}", {"archived": True})
-                time.sleep(0.25)
+                notion_api.archive_block(blocks[i]["id"])
     return rep
 
 

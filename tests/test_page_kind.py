@@ -36,25 +36,26 @@ class TestTellingThemApart:
 
 class TestTheHealerLeavesItAlone:
 
-    def test_no_repair_runs_on_a_lecture_page(self, monkeypatch, capsys):
+    def test_no_repair_runs_on_a_lecture_page(self, in_memory_page, monkeypatch,
+                                              capsys):
+        row = in_memory_page(properties=page("Learn")["properties"])
         ran = []
-        monkeypatch.setattr(hp, "_page", lambda pid: page("Learn"))
         monkeypatch.setattr(hp, "_skipped_pages", lambda: set())
         for name in ("strip_furniture", "strip_backmatter", "clean_page",
                      "wrap_math_page", "heal_figures", "heal_verify"):
             monkeypatch.setattr(hp, name,
                                 lambda *a, _n=name, **k: ran.append(_n) or {})
-        hp.heal(["p"], apply=False)
+        hp.heal([row.page_id], apply=False)
         assert ran == []
         assert "not a paper" in capsys.readouterr().out
 
-    def test_a_paper_is_still_healed(self, monkeypatch):
+    def test_a_paper_is_still_healed(self, in_memory_page, monkeypatch):
+        row = in_memory_page(properties=page("Nature")["properties"])
         ran = []
-        monkeypatch.setattr(hp, "_page", lambda pid: page("Nature"))
         monkeypatch.setattr(hp, "_skipped_pages", lambda: set())
         monkeypatch.setattr(hp, "strip_furniture",
                             lambda *a, **k: ran.append("strip_furniture") or {})
         monkeypatch.setattr(hp, "strip_backmatter",
                             lambda *a, **k: (_ for _ in ()).throw(RuntimeError("stop")))
-        hp.heal(["p"], apply=False)
+        hp.heal([row.page_id], apply=False)
         assert ran == ["strip_furniture"]

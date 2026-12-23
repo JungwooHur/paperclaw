@@ -45,6 +45,8 @@ Prevent / Repair / Detect (same shape as the rest of this dir):
 """
 import re
 
+import notion_api
+
 # Types whose rich_text carries paper-body inline equations + prose. Mirrors
 # wrap_math._TEXT_TYPES — deliberately EXCLUDES callout/toggle (Q&A callouts are
 # managed by auto_fix_qa; paper math lives in paragraphs/headings/quotes/lists).
@@ -162,11 +164,7 @@ def _repair_block_spans(spans: list, strip_tail: bool):
 
 
 def heal_equations(page_id: str, apply: bool = False) -> dict:
-    import time
-    import verify_sections as vs                      # lazy: avoid import cycle
-    from translate_fulltext import notion
-
-    blocks = vs.fetch_blocks(page_id)
+    blocks = notion_api.children(page_id)
     rep = {"page": page_id, "scanned": len(blocks), "edited": 0, "equations": 0}
     for i, b in enumerate(blocks):
         t = b["type"]
@@ -194,8 +192,7 @@ def heal_equations(page_id: str, apply: bool = False) -> dict:
         rep["edited"] += 1
         rep["equations"] += n_eq
         if apply:
-            notion("PATCH", f"/blocks/{b['id']}", patch)
-            time.sleep(0.35)
+            notion_api.update_block(b["id"], patch)
     return rep
 
 

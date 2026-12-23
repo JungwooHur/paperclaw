@@ -15,6 +15,8 @@ here too: it archives what the new images stand in for, and nothing else.
 """
 import dedup_tables as dt
 import extract_paper_tables as ept
+import in_memory_page as imp
+import notion_api
 
 
 def image(bid, caption, name="table_0.png", kind="file"):
@@ -160,3 +162,60 @@ class TestAForcedTableRunReplaces:
                   image("old", "Table 1: Main results")]
         keys = {ept._cap_key("Table 1: Main results")}
         assert ept.replaced_by(blocks, keys) == ["old"]
+
+
+def table(caption):
+    return {"type": "image", "image": {
+        "type": "external", "external": {"url": "https://files.example/t.png"},
+        "caption": [imp.text(caption)]}}
+
+
+def captions(blocks):
+    return ["".join(s["plain_text"] for s in b["image"]["caption"])
+            for b in blocks if b["type"] == "image"]
+
+
+class TestDeduplicatingAPage:
+
+    def piled_page(self, in_memory_page):
+        return in_memory_page([
+            imp.para(imp.text("본문")), table("TABLE I: A"),
+            imp.para(imp.text("본문")), table("TABLE I: A"),
+            table("TABLE II: B"), table("TABLE I: A")])
+
+    def test_the_page_keeps_one_image_per_table(self, in_memory_page):
+        page = self.piled_page(in_memory_page)
+        dt.dedup_tables(page.page_id, apply=True)
+        blocks = notion_api.children(page.page_id)
+        assert captions(blocks) == ["TABLE I: A", "TABLE II: B"]
+        assert len(blocks) == 4
+
+    def test_it_reports_the_copies_it_archived(self, in_memory_page):
+        page = self.piled_page(in_memory_page)
+        copies = [b["id"] for b in notion_api.children(page.page_id)][3::2]
+        rep = dt.dedup_tables(page.page_id, apply=True)
+        assert (rep["would_archive"], rep["archived"]) == (2, copies)
+
+    def test_without_apply_it_reports_and_writes_nothing(self,
+                                                         in_memory_page):
+        page = self.piled_page(in_memory_page)
+        assert dt.dedup_tables(page.page_id)["would_archive"] == 2
+        assert len(notion_api.children(page.page_id)) == 6
+
+    def test_a_copy_notion_refuses_is_reported_and_the_rest_go(
+            self, in_memory_page, monkeypatch):
+        page = self.piled_page(in_memory_page)
+        stubborn = notion_api.children(page.page_id)[3]["id"]
+        send = page.send
+
+        def refusing(method, path, body):
+            if method == "PATCH" and path == f"/blocks/{stubborn}":
+                raise notion_api.Refused(f"{method} {path}", 400,
+                                         "validation_error", "refused")
+            return send(method, path, body)
+
+        monkeypatch.setattr(page, "send", refusing)
+        rep = dt.dedup_tables(page.page_id, apply=True)
+        assert rep["archive_failed"][0].startswith(stubborn[-8:])
+        assert captions(notion_api.children(page.page_id)) == [
+            "TABLE I: A", "TABLE I: A", "TABLE II: B"]

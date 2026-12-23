@@ -24,11 +24,9 @@ import argparse
 import json
 import re
 import sys
-import time
 
 sys.path.insert(0, __import__("os").path.dirname(__import__("os").path.abspath(__file__)))
-import verify_sections as vs
-from translate_fulltext import notion
+import notion_api
 
 # Chrome-exclusive markers (Korean as translated + English source form). Each is
 # unambiguous enough that its presence alone marks the WHOLE block as furniture.
@@ -88,7 +86,7 @@ def _strip_inline_runs(rich_text):
 
 
 def strip_furniture(page_id: str, apply: bool = False) -> dict:
-    blocks = vs.fetch_blocks(page_id)
+    blocks = notion_api.children(page_id)
     rep = {"page": page_id, "scanned": len(blocks), "archived": 0, "edited": 0}
     for b in blocks:
         if b["type"] not in _TEXT_TYPES:
@@ -99,8 +97,7 @@ def strip_furniture(page_id: str, apply: bool = False) -> dict:
         if FURNITURE.search(text):
             rep["archived"] += 1
             if apply:
-                notion("PATCH", f"/blocks/{b['id']}", {"archived": True})
-                time.sleep(0.34)
+                notion_api.archive_block(b["id"])
             continue
         # 2) inline furniture phrase -> strip; archive the block if nothing remains
         if INLINE.search(text):
@@ -114,13 +111,11 @@ def strip_furniture(page_id: str, apply: bool = False) -> dict:
             if not remaining.strip() and not has_eq:
                 rep["archived"] += 1
                 if apply:
-                    notion("PATCH", f"/blocks/{b['id']}", {"archived": True})
-                    time.sleep(0.34)
+                    notion_api.archive_block(b["id"])
             else:
                 rep["edited"] += 1
                 if apply:
-                    notion("PATCH", f"/blocks/{b['id']}", {t: {"rich_text": new_rt}})
-                    time.sleep(0.34)
+                    notion_api.update_block(b["id"], {t: {"rich_text": new_rt}})
     rep["would_archive"] = rep["archived"]
     return rep
 

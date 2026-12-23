@@ -792,52 +792,59 @@ class TestAnAppliedRun:
         assert (dry["pdf_fallback"], rep["pdf_fallback"]) == (0, 0)
 
 
-def healer_with_figures(monkeypatch, fig):
-    """`hp.heal` with every heal but `heal_figures` (which returns `fig`) a no-op."""
-    monkeypatch.setattr(hp, "_page", lambda pid: {"id": pid, "properties": {}})
+def healer_with_figures(in_memory_page, monkeypatch, fig):
+    """`hp.heal` with every heal but `heal_figures` (which returns `fig`) a no-op;
+    returns the id of the in-memory page it heals."""
+    page_id = in_memory_page().page_id
     monkeypatch.setattr(hp, "_skipped_pages", lambda: set())
     for name in ("strip_furniture", "strip_backmatter", "clean_page", "wrap_math_page",
                  "heal_equations", "heal_mangled", "heal_fences", "heal_tables",
                  "heal_pdf_media", "heal_references", "heal_verify"):
         monkeypatch.setattr(hp, name, lambda *a, **k: {"dedup_refused": None})
     monkeypatch.setattr(hp, "heal_figures", lambda *a, **k: fig)
+    return page_id
 
 
 def figure_journal(capsys):
     return [ln for ln in capsys.readouterr().err.splitlines() if "FIGURES" in ln]
 
 
-def test_the_healer_journal_names_each_unplaced_figure(monkeypatch, capsys):
-    healer_with_figures(monkeypatch, {"placed": 1, "unplaced": [
+def test_the_healer_journal_names_each_unplaced_figure(in_memory_page, monkeypatch,
+                                                       capsys):
+    pid = healer_with_figures(in_memory_page, monkeypatch, {"placed": 1, "unplaced": [
         {"label": "1", "reason": "not found in the PDF"},
         {"label": "A.1", "reason": "crop refused: the crop holds body prose"}]})
-    hp.heal(["pg"], apply=True)
+    hp.heal([pid], apply=True)
     assert figure_journal(capsys) == [
-        "  pg: FIGURES not placed: 1 (not found in the PDF); "
+        f"  {pid}: FIGURES not placed: 1 (not found in the PDF); "
         "A.1 (crop refused: the crop holds body prose)"]
 
 
-def test_the_healer_journal_names_a_pdf_that_failed(monkeypatch, capsys):
+def test_the_healer_journal_names_a_pdf_that_failed(in_memory_page, monkeypatch, capsys):
     no_writes(monkeypatch)
     source(monkeypatch, PANELS)
     monkeypatch.setattr(pm, "fetch_pdf", pdf_down)
-    healer_with_figures(monkeypatch, ef.inject_figures("pg", "arxiv-id"))
-    hp.heal(["pg"], apply=True)
+    pid = healer_with_figures(in_memory_page, monkeypatch,
+                              ef.inject_figures("pg", "arxiv-id"))
+    hp.heal([pid], apply=True)
     assert figure_journal(capsys) == [
-        "  pg: FIGURES error PDF fetch or render failed: OSError: PDF down"]
+        f"  {pid}: FIGURES error PDF fetch or render failed: OSError: PDF down"]
 
 
-def test_the_healer_journal_is_quiet_on_a_paper_with_no_html(monkeypatch, capsys):
+def test_the_healer_journal_is_quiet_on_a_paper_with_no_html(in_memory_page, monkeypatch,
+                                                             capsys):
     no_writes(monkeypatch)
     source(monkeypatch, None)
     monkeypatch.setattr(ef, "fetch_html", lambda _a: (None, None))
-    healer_with_figures(monkeypatch, ef.inject_figures("pg", "arxiv-id"))
-    hp.heal(["pg"], apply=True)
+    pid = healer_with_figures(in_memory_page, monkeypatch,
+                              ef.inject_figures("pg", "arxiv-id"))
+    hp.heal([pid], apply=True)
     assert figure_journal(capsys) == []
 
 
-def test_the_healer_counts_the_figures_the_pdf_path_placed(monkeypatch, capsys):
-    healer_with_figures(monkeypatch, {"placed": 0, "pdf_fallback": 2})
-    hp.heal(["pg"], apply=True)
+def test_the_healer_counts_the_figures_the_pdf_path_placed(in_memory_page, monkeypatch,
+                                                           capsys):
+    pid = healer_with_figures(in_memory_page, monkeypatch, {"placed": 0, "pdf_fallback": 2})
+    hp.heal([pid], apply=True)
     out = capsys.readouterr().out
     assert " figures=2 " in out and "healed 1/1" in out

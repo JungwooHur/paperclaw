@@ -67,9 +67,11 @@ pytest                                 # tests/ , offline, no Notion access
 ```
 
 Tests live in `tests/` and reach the scripts through `tests/conftest.py`, which
-puts that directory on the path the same way the scripts reach each other. Only
-pure helpers are covered — anything that calls Notion is left to the dry-run
-flags the scripts already carry.
+puts that directory on the path the same way the scripts reach each other. They
+cover pure helpers, and each script that reaches Notion only through
+`notion_api`, run on the in-memory page that a recorded fixture holds to
+Notion's answers (paper scripts' README, "Calling Notion"); a script still on
+the shared reader and writer is left to its dry-run flags.
 
 **The test suites must stay offline.** A test that reaches the network turns an
 unrelated outage into a red build, and a red build that isn't your fault trains

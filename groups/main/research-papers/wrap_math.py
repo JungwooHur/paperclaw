@@ -38,6 +38,8 @@ letters and bare numbers — which a regex can't tell from prose — are left al
 """
 import re
 
+import notion_api
+
 # Already-delimited math — preserve these regions verbatim (idempotency). Mirrors
 # save_qa_callout._MATH so we never touch or double-wrap existing equations.
 _DELIMITED = re.compile(
@@ -170,15 +172,12 @@ def _reconstruct(b: dict) -> str:
 
 
 def wrap_math_page(page_id: str, apply: bool = False) -> dict:
-    import time
-    import verify_sections as vs
     import reference_section
-    from translate_fulltext import notion
     from save_qa_callout import _inline_rich_text
 
     # Never rewrite the injected English reference list — its entries carry real
     # LaTeX (`\pi_{0.6} model card`) and are meant to stay verbatim.
-    blocks = reference_section.body_blocks(vs.fetch_blocks(page_id))
+    blocks = reference_section.body_blocks(notion_api.children(page_id))
     rep = {"page": page_id, "scanned": len(blocks), "edited": 0}
     for b in blocks:
         t = b["type"]
@@ -201,8 +200,7 @@ def wrap_math_page(page_id: str, apply: bool = False) -> dict:
             continue                                  # produced no equation -> skip
         rep["edited"] += 1
         if apply:
-            notion("PATCH", f"/blocks/{b['id']}", {t: {"rich_text": rt}})
-            time.sleep(0.35)
+            notion_api.update_block(b["id"], {t: {"rich_text": rt}})
     return rep
 
 

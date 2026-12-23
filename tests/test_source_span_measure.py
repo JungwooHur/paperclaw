@@ -749,20 +749,19 @@ class TestTextBesideAFigure:
         assert chars["6.1"] == len(self.INTRO) + 2 * len(self.BODY), chars
         assert not [f for f in report["findings"] if f.get("section") == "6.1"], report
 
-    def test_the_columns_are_read_left_to_right_in_place(self, monkeypatch):
+    def test_the_columns_are_read_left_to_right_in_place(self):
         children = {
             "columns": [{"type": "column", "id": "left"}, {"type": "column", "id": "right"}],
             "left": [block("paragraph", "left one"), block("paragraph", "left two")],
             "right": [block("paragraph", "right one")],
         }
-        monkeypatch.setattr(vs, "fetch_blocks", children.__getitem__)
         got = vs.reading_order([block("paragraph", "before"),
                                 {"type": "column_list", "id": "columns"},
-                                block("paragraph", "after")])
+                                block("paragraph", "after")], children.__getitem__)
         assert [b["id"] for b in got] == ["before", "left one", "left two", "right on",
                                           "after"]
 
-    def test_a_column_list_inside_a_column_is_read_in_place(self, monkeypatch):
+    def test_a_column_list_inside_a_column_is_read_in_place(self):
         children = {
             "columns": [{"type": "column", "id": "left"}, {"type": "column", "id": "right"}],
             "left": [block("paragraph", "left one"), {"type": "column_list", "id": "inner"},
@@ -772,10 +771,9 @@ class TestTextBesideAFigure:
             "inner b": [block("paragraph", "nested b")],
             "right": [block("paragraph", "right one")],
         }
-        monkeypatch.setattr(vs, "fetch_blocks", children.__getitem__)
         got = vs.reading_order([block("paragraph", "before"),
                                 {"type": "column_list", "id": "columns"},
-                                block("paragraph", "after")])
+                                block("paragraph", "after")], children.__getitem__)
         assert [b["id"] for b in got] == ["before", "left one", "nested a", "nested b",
                                           "left two", "right on", "after"]
 
