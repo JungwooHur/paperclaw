@@ -39,17 +39,18 @@ not linked. An unlinked number is visibly unverified; a wrong link is not.
 `--force` rebuilds an existing reference section instead of leaving it alone.
 """
 import argparse
+import itertools
+import json
 import os
 import re
 import sys
-import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import extract_paper_figures as ef                      # noqa: E402
+import notion_api                                       # noqa: E402
 import verify_sections as vs                            # noqa: E402
 from save_qa_callout import block_text, HEADING_LEVEL   # noqa: E402
-from translate_fulltext import notion                   # noqa: E402
 import reference_section                                # noqa: E402
 
 REFS_HEADING = "References"
@@ -508,10 +509,9 @@ def _archive(ids: list) -> list:
     """
     for i, bid in enumerate(ids):
         try:
-            notion("PATCH", f"/blocks/{bid}", {"archived": True})
-        except Exception:
+            notion_api.archive_block(bid)
+        except notion_api.NotionError:
             return ids[i:]
-        time.sleep(0.15)
     return []
 
 
@@ -576,6 +576,55 @@ class UnreadableList(ValueError):
     """The list would not be recognised as a reference list once written."""
 
 
+class ListCutShortError(RuntimeError):
+    """The reference list's append failed.
+
+    Attributes:
+        landed: How many of its entries are known to be on the page.
+    """
+
+    def __init__(self, landed: int, total: int, cause: notion_api.NotionError):
+        # `Exception.__str__` is the cause's text without its count of
+        # children landed.
+        super().__init__(f"{landed} of {total} reference entries known to have "
+                         f"landed: {Exception.__str__(cause)}")
+        self.landed = landed
+
+
+CUT_LISTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "cut_lists")
+
+
+def _record_path(page_id: str) -> str:
+    """The file holding page `page_id`'s `cut_record`."""
+    return os.path.join(CUT_LISTS_DIR, page_id.replace("-", "") + ".json")
+
+
+def cut_record(page_id: str):
+    """The record a failed append left of page `page_id`'s reference list
+    cut short: {"page": the page id, "landed": the entries known to have
+    landed}; None when there is none."""
+    try:
+        with open(_record_path(page_id)) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
+
+
+def _write_record(page_id: str, landed: int) -> None:
+    """Writes page `page_id`'s `cut_record` whole, through a file beside it
+    renamed over its name."""
+    os.makedirs(CUT_LISTS_DIR, exist_ok=True)
+    path = _record_path(page_id)
+    with open(path + ".tmp", "w") as f:
+        json.dump({"page": page_id, "landed": landed}, f)
+    os.replace(path + ".tmp", path)
+
+
+def _drop_record(page_id: str) -> None:
+    os.remove(_record_path(page_id))
+
+
 def written_label(entry: dict) -> str:
     """The label an entry is written under: its own, or else its number.
 
@@ -617,29 +666,102 @@ def inject_references(page_id: str, entries: list, apply: bool) -> dict:
             bibliography and the healer would write it again, on every cycle. A
             copy count never sees that loop, because the old list is always gone
             before the new one arrives, so it is refused here, before the write.
+        ListCutShortError: the append failed and the page does not hold
+            every entry; it names how many entries landed.
     """
     if not list_is_recognised(entries):
         raise UnreadableList(f"{len(entries)} entries would not read as a "
                              f"reference list once written")
-    ids = {}
     blocks = [{"object": "block", "type": "heading_1",
                "heading_1": {"rich_text": [{"type": "text",
                                             "text": {"content": REFS_HEADING}}]}}]
-    for text in entry_texts(entries):
-        blocks.append({"object": "block", "type": "paragraph",
-                       "paragraph": {"rich_text": [
-                           {"type": "text", "text": {"content": text}}]}})
+    blocks += _paragraphs(entry_texts(entries))
     if not apply:
         return {}
-    made = []
-    for i in range(0, len(blocks), 90):
-        r = notion("PATCH", f"/blocks/{page_id}/children",
-                   {"children": blocks[i:i + 90]})
-        made.extend(r["results"])
-        time.sleep(0.4)
-    for e, blk in zip(entries, made[1:]):
-        ids[e["num"]] = blk["id"]
-    return ids
+    try:
+        made = notion_api.append(page_id, blocks)
+    except notion_api.NotionError as err:
+        return _whole_list(page_id, entries, err, max(err.landed - 1, 0))
+    return {e["num"]: blk["id"] for e, blk in zip(entries, made[1:])}
+
+
+def _whole_list(page_id: str, entries: list, err: notion_api.NotionError,
+                landed: int) -> dict:
+    """{num: block_id} for every entry, read from the page, when `err` failed
+    an append of the list as outcome unknown and the page holds every entry.
+
+    Raises:
+        ListCutShortError: `err` is another failure, or the page cannot be
+            read or does not hold every entry; `landed` are known to be on
+            it.
+    """
+    if isinstance(err, notion_api.OutcomeUnknown):
+        try:
+            listed, _why = list_state(notion_api.children(page_id), entries)
+        except notion_api.NotionError:
+            listed = None
+        if listed and len(listed) == len(entries):
+            return {e["num"]: b["id"] for e, b in zip(entries, listed)}
+    raise ListCutShortError(landed, len(entries), err) from err
+
+
+def _paragraphs(texts: list) -> list:
+    """A paragraph of each of `texts`, as a write takes it."""
+    return [{"object": "block", "type": "paragraph",
+             "paragraph": {"rich_text": [{"type": "text",
+                                          "text": {"content": text}}]}}
+            for text in texts]
+
+
+def list_state(blocks: list, entries: list) -> tuple:
+    """Reads the paragraphs directly below the page's References heading, up
+    to the first block of another kind, against `entries`.
+
+    Returns:
+        (listed, None) when they are the first of `entries` as `entry_texts`
+        writes them, one or more, all or fewer with none of the rest
+        anywhere below the heading; `listed` are their blocks. (None, why)
+        otherwise, `why` saying what the page holds instead.
+    """
+    heads = reference_headings(blocks)
+    if not heads:
+        return None, "no References heading"
+    if len(heads) > 1:
+        return None, f"{len(heads)} References headings"
+    at = next(i for i, b in enumerate(blocks) if b["id"] == heads[0])
+    listed = list(itertools.takewhile(lambda b: b["type"] == "paragraph",
+                                      blocks[at + 1:]))
+    got, texts = [block_text(b) for b in listed], entry_texts(entries)
+    if not got or got != texts[:len(got)]:
+        return None, ("the paragraphs below the heading are not the first "
+                      "entries as written")
+    if {block_text(b) for b in blocks[at + 1:]} & set(texts[len(got):]):
+        return None, "an entry missing from the list is already below it"
+    return listed, None
+
+
+def complete_references(page_id: str, entries: list, listed: list,
+                        apply: bool) -> dict:
+    """Append the entries `listed` lacks after its last block; return
+    {num: block_id} for every entry.
+
+    Args:
+        listed: The blocks of the first entries, as `list_state` reads them.
+
+    Raises:
+        ListCutShortError: the append failed and the page does not hold
+            every entry; it names how many entries landed.
+    """
+    if not apply:
+        return {}
+    have = len(listed)
+    try:
+        made = notion_api.append(page_id,
+                                 _paragraphs(entry_texts(entries[have:])),
+                                 after=listed[-1]["id"])
+    except notion_api.NotionError as err:
+        return _whole_list(page_id, entries, err, have + err.landed)
+    return {e["num"]: b["id"] for e, b in zip(entries, listed + made)}
 
 
 MAX_SPANS = 100
@@ -863,13 +985,14 @@ def link_page(page_id: str, arxiv_id: str = None, apply: bool = False,
            "sections_skipped": 0, "slots_linked": 0, "refs": "kept"}
     # Cheap exit FIRST. This runs on the 5-minute healer against every recently
     # edited page, and fetching the paper's HTML to discover there is nothing to do
-    # would put a network round-trip on each of them, every cycle. The reference
-    # list is written once, with its links, so its presence means the work is done.
+    # would put a network round-trip on each of them, every cycle.
     if blocks is None:
-        blocks = vs.fetch_blocks(page_id)
+        blocks = notion_api.children(page_id)
+    record = cut_record(page_id)
+    found = _find_refs_heading(blocks)
     # `relink` re-runs the citation pass over an existing reference list, which is
     # how an improvement to the alignment reaches pages that were already built.
-    if not force and not relink and _find_refs_heading(blocks):
+    if not force and not relink and found and not record:
         rep["refs"] = "already present"
         return rep
     # Placed before the text has all arrived, the list ends up ABOVE the rest of it:
@@ -903,8 +1026,28 @@ def link_page(page_id: str, arxiv_id: str = None, apply: bool = False,
                         if rep["bibitems"] else "no bibliography in source")
         return rep
 
-    found = _find_refs_heading(blocks)
-    if found and not force:
+    if record and not force:
+        listed, why = list_state(blocks, entries)
+        verb = "removed" if apply else "would be removed"
+        if not listed:
+            rep["record"] = f"{verb}: {why}; the page is left as it is"
+        elif len(listed) < len(entries):
+            try:
+                ref_ids = complete_references(page_id, entries, listed, apply)
+            except ListCutShortError as err:
+                _write_record(page_id, err.landed)
+                raise
+            rep["refs"] = (f"{'completed' if apply else 'would complete'} "
+                           f"{len(entries) - len(listed)} of {len(entries)}")
+        else:
+            ref_ids = {e["num"]: b["id"] for e, b in zip(entries, listed)}
+            rep["refs"] = f"already present ({len(ref_ids)})"
+            rep["record"] = f"{verb}: the list is whole"
+        if apply:
+            _drop_record(page_id)
+        if not listed:
+            return rep
+    elif found and not force:
         by_id = {x["id"]: block_text(x) for x in blocks}
         ref_ids = ref_ids_from_texts({bid: by_id.get(bid, "") for bid in found[1]},
                                      entries)
@@ -940,8 +1083,12 @@ def link_page(page_id: str, arxiv_id: str = None, apply: bool = False,
                 rep["error"] = (f"archiving the old list stopped with {len(left)} "
                                 f"block(s) left; nothing written")
                 return rep
-            blocks = vs.fetch_blocks(page_id)
-        ref_ids = inject_references(page_id, entries, apply)
+            blocks = notion_api.children(page_id)
+        try:
+            ref_ids = inject_references(page_id, entries, apply)
+        except ListCutShortError as err:
+            _write_record(page_id, err.landed)
+            raise
         rep["refs"] = f"{'injected' if apply else 'would inject'} {len(entries)}"
 
     src = source_citation_sequence(html)
@@ -1008,18 +1155,17 @@ def link_page(page_id: str, arxiv_id: str = None, apply: bool = False,
             check_prose_only((blk.get(blk["type"]) or {}).get("rich_text"),
                              rich, bid)
             try:
-                notion("PATCH", f"/blocks/{bid}",
-                       {blk["type"]: {"rich_text": rich}})
+                notion_api.update_block(bid, {blk["type"]: {"rich_text": rich}})
                 rep["slots_linked"] += len(mapping)
-            except Exception as e:
+            except notion_api.NotionError as e:
                 rep.setdefault("errors", []).append(f"{bid}: {type(e).__name__}")
-            time.sleep(0.2)
     # An author-year paper has no numeric markers to align at all; its citations
     # are linked by name, exactly.
-    rep["label_linked"] = link_labels(page_id, vs.fetch_blocks(page_id),
+    rep["label_linked"] = link_labels(page_id, notion_api.children(page_id),
                                       entries, ref_ids, apply)
-    rep["author_year_linked"] = link_author_year(page_id, vs.fetch_blocks(page_id),
-                                                 ay_index, ref_ids, entries_by_num, apply)
+    rep["author_year_linked"] = link_author_year(
+        page_id, notion_api.children(page_id), ay_index, ref_ids,
+        entries_by_num, apply)
     return rep
 
 
@@ -1212,8 +1358,7 @@ def link_author_year(page_id: str, blocks: list, index: dict, ref_ids: dict,
         check_link_only(spans, out, b["id"])
         linked += hits
         if apply:
-            notion("PATCH", f"/blocks/{b['id']}", {kind: {"rich_text": out}})
-            time.sleep(0.2)
+            notion_api.update_block(b["id"], {kind: {"rich_text": out}})
     return linked
 
 
@@ -1318,8 +1463,7 @@ def link_labels(page_id: str, blocks: list, entries: list, ref_ids: dict,
         out = coalesce(out)
         linked += hits
         if apply:
-            notion("PATCH", f"/blocks/{b['id']}", {kind: {"rich_text": out}})
-            time.sleep(0.2)
+            notion_api.update_block(b["id"], {kind: {"rich_text": out}})
     return linked
 
 
@@ -1363,10 +1507,7 @@ def heal_references(page_id: str, apply: bool = False, created_time: str = None)
 def _heal_references(page_id: str, apply: bool = False, created_time: str = None) -> dict:
     """`heal_references` without the line it prints on a failure."""
     if created_time is None:
-        try:
-            created_time = notion("GET", f"/pages/{page_id}").get("created_time")
-        except Exception:
-            created_time = None
+        created_time = notion_api.page(page_id)["created_time"]
     if created_time:
         import datetime
         made = _parse_time(created_time)
@@ -1383,7 +1524,7 @@ def _heal_references(page_id: str, apply: bool = False, created_time: str = None
             # row added months ago reaches here; only the translation's own age
             # can tell it from a page translated long ago. The blocks read for
             # that are handed on, so the page is not fetched twice.
-            blocks = vs.fetch_blocks(page_id)
+            blocks = notion_api.children(page_id)
             since = translated_at(blocks, collect_papers._me_id())
             if since is None or (now - since).days > HEAL_MAX_AGE_DAYS:
                 return {"page": page_id, "skipped": f"page is {age.days}d old"}
@@ -1401,7 +1542,6 @@ def main() -> int:
     ap.add_argument("--relink", action="store_true",
                     help="keep the reference list, re-run the citation linking")
     a = ap.parse_args()
-    import json
     print(json.dumps(link_page(a.page, a.arxiv, apply=not a.dry_run,
                                force=a.force, relink=a.relink),
                      ensure_ascii=False, indent=1))

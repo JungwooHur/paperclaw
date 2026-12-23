@@ -9,6 +9,8 @@ The repair inserts brackets and nothing else. Every character that was there
 before is still there, in the same order, which is what makes it safe to run on
 a page a person is reading.
 """
+from in_memory_page import heading, para, text, texts
+import notion_api
 import superscript_citations as sc
 
 
@@ -87,3 +89,44 @@ class TestItOnlyInserts:
     def test_running_it_twice_changes_nothing_more(self):
         once = sc.convert("(ABC)11,12는", 62)
         assert sc.convert(once, 62) == once
+
+
+ENTRIES = ["[1] A. Author. Method12 revisited.",
+           "[11] B. Author. A second title.",
+           "[12] C. Author. A third title."]
+
+
+def nature_page(in_memory_page):
+    return in_memory_page(
+        [para(text("이 방법11,12는 기존 연구를 따른다.")),
+         para(text("승률은 57.0이었다.")), heading("References")]
+        + [para(text(e)) for e in ENTRIES])
+
+
+class TestHealingAPage:
+
+    def test_a_glued_citation_is_bracketed(self, in_memory_page):
+        page = nature_page(in_memory_page)
+        sc.heal_page(page.page_id, 12, apply=True)
+        assert texts(notion_api.children(page.page_id))[:2] == [
+            "이 방법 [11,12]는 기존 연구를 따른다.", "승률은 57.0이었다."]
+
+    def test_the_reference_list_is_left_as_it_was(self, in_memory_page):
+        page = nature_page(in_memory_page)
+        sc.heal_page(page.page_id, 12, apply=True)
+        assert texts(notion_api.children(page.page_id))[3:] == ENTRIES
+
+    def test_a_second_pass_writes_nothing(self, in_memory_page):
+        page = nature_page(in_memory_page)
+        sc.heal_page(page.page_id, 12, apply=True)
+        before = notion_api.children(page.page_id)
+        rep = sc.heal_page(page.page_id, 12, apply=True)
+        assert notion_api.children(page.page_id) == before
+        assert rep["blocks"] == 0
+
+    def test_a_dry_run_reports_and_writes_nothing(self, in_memory_page):
+        page = nature_page(in_memory_page)
+        before = notion_api.children(page.page_id)
+        rep = sc.heal_page(page.page_id, 12)
+        assert notion_api.children(page.page_id) == before
+        assert (rep["blocks"], rep["citations"]) == (1, 1)

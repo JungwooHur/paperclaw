@@ -39,7 +39,9 @@ import re
 import sys
 import urllib.request
 
-import auto_save_qa as aq
+import notion_api
+
+FETCH_TIMEOUT = 30  # Seconds one source fetch waits for an answer.
 
 # Native-latest first (matches the figures the reader sees), then ar5iv and
 # explicit v1 as fallbacks — native-latest sometimes renders WITHOUT the
@@ -66,8 +68,8 @@ def fetch_arxiv_html(arxiv_id):
         url = tmpl.format(id=arxiv_id)
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            html = urllib.request.urlopen(req, timeout=aq.HTTP_TIMEOUT).read().decode(
-                "utf-8", "ignore")
+            html = urllib.request.urlopen(
+                req, timeout=FETCH_TIMEOUT).read().decode("utf-8", "ignore")
         except Exception:
             continue
         if len(html) > 50000 and "ltx_document" in html and "Fatal error" not in html:
@@ -119,22 +121,11 @@ def classify_bibliography(html):
 
 
 def page_arxiv_id(page_id):
-    p = aq.api_get(f"/pages/{page_id}")
+    p = notion_api.page(page_id)
     url = (p.get("properties", {}).get("Paper URL", {}) or {}).get("url") or ""
     m = re.search(r"(?:abs|pdf|html)/(\d{4}\.\d{4,5})", url) or \
         re.search(r"(\d{4}\.\d{4,5})", url)
     return m.group(1) if m else None
-
-
-def all_blocks(page_id):
-    out, cur = [], None
-    while True:
-        q = "?page_size=100" + (f"&start_cursor={cur}" if cur else "")
-        d = aq.api_get(f"/blocks/{page_id}/children{q}")
-        out += d["results"]
-        if not d.get("has_more"):
-            return out
-        cur = d["next_cursor"]
 
 
 def block_text(b):
@@ -172,11 +163,7 @@ def patch_block_text(b, new_text):
     body = {"type": "text", "text": {"content": new_text, "link": link}}
     if ann:
         body["annotations"] = ann
-    req = urllib.request.Request(
-        aq.API + f"/blocks/{b['id']}", method="PATCH",
-        data=__import__("json").dumps({t: {"rich_text": [body]}}).encode(),
-        headers=aq.headers())
-    urllib.request.urlopen(req, timeout=aq.HTTP_TIMEOUT).read()
+    notion_api.update_block(b["id"], {t: {"rich_text": [body]}})
 
 
 def strip_cites(text):
@@ -214,7 +201,7 @@ def main():
     if style == "unknown":
         sys.exit("bibliography style unrecognized; aborting (no safe audit)")
 
-    blocks = all_blocks(args.page)
+    blocks = notion_api.children(args.page)
     blocks = reference_section.body_blocks(blocks)
     seq, total, out_of_range, fabricated_blocks = [], 0, [], []
     for b in blocks:

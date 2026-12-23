@@ -14,7 +14,7 @@ edit keeping the page inside the window that brings the healers back.
 
 The names below are invented.
 """
-import time
+import pytest
 
 import extract_paper_figures as ef
 import link_references as lr
@@ -65,60 +65,21 @@ def body(sections=6, chars=1500):
     return out
 
 
-class FakeNotion:
-    """A page's top-level blocks, answering the calls the two healers make."""
-
-    def __init__(self, blocks):
-        self.blocks = [dict(b) for b in blocks]
-        self.appends = 0
-        self._made = 0
-
-    def live(self, _page_id=None):
-        return [b for b in self.blocks if not b.get("archived")]
-
-    def api(self, method, path, body=None, **_):
-        if method == "PATCH" and path.endswith("/children"):
-            made = []
-            for child in body["children"]:
-                kind = child["type"]
-                text = "".join(s["text"]["content"] for s in child[kind]["rich_text"])
-                self._made += 1
-                made.append(block(f"new{self._made}", kind, text))
-            self.blocks += made
-            self.appends += 1
-            return {"results": made}
-        target = next(b for b in self.blocks if b["id"] == path.rsplit("/", 1)[1])
-        if body.get("archived"):
-            target["archived"] = True
-        else:
-            for value in body.values():
-                for span in (value.get("rich_text") or () if isinstance(value, dict) else ()):
-                    # As Notion reads a span back: its text as `plain_text`, and
-                    # a link as `href` as well.
-                    span.setdefault("plain_text", span["text"]["content"])
-                    link = (span.get("text") or {}).get("link")
-                    if link:
-                        span["href"] = link["url"]
-            target.update(body)
-        return target
-
-    def send(self, method, path, body):
-        """Answers the back-matter repair's requests through `notion_api`."""
-        if method == "GET" and path.split("?")[0].endswith("/children"):
-            return {"results": self.live(), "has_more": False,
-                    "next_cursor": None}
-        if method == "PATCH" and body == {"archived": True}:
-            return self.api(method, path, body)
-        raise NotImplementedError(f"FakeNotion does not answer {method} {path}")
+def unsaved(b):
+    """`b` as a write takes it: without its id."""
+    return {k: v for k, v in b.items() if k != "id"}
 
 
-def written_entries(monkeypatch, entries):
+def live(page_id):
+    """The page's blocks, as Notion reads them."""
+    return notion_api.children(page_id)
+
+
+def written_entries(in_memory_page, entries):
     """The paragraph text `inject_references` writes for each entry."""
-    fake = FakeNotion([])
-    monkeypatch.setattr(lr, "notion", fake.api)
-    monkeypatch.setattr(time, "sleep", lambda _s: None)
-    lr.inject_references("page", entries, apply=True)
-    return [rs.block_text(b) for b in fake.blocks[1:]]
+    page = in_memory_page()
+    lr.inject_references(page.page_id, entries, apply=True)
+    return [rs.block_text(b) for b in live(page.page_id)[1:]]
 
 
 class TestTheLabelKeepsItsYear:
@@ -130,28 +91,27 @@ class TestTheLabelKeepsItsYear:
         wrapped = natbib_item(1, "[Doe et al. [2021]]", "Jane Doe.", "A title.")
         assert lr.parse_bibliography(wrapped)[0]["label"] == "Doe et al. [2021]"
 
-    def test_the_written_entry_opens_with_the_whole_label(self, monkeypatch):
-        texts = written_entries(monkeypatch, lr.parse_bibliography(NATBIB))
+    def test_the_written_entry_opens_with_the_whole_label(self, in_memory_page):
+        texts = written_entries(in_memory_page, lr.parse_bibliography(NATBIB))
         assert texts[0].startswith("[Doe et al. [2021]] Jane Doe")
 
 
 class TestTheBoundarySeesTheList:
 
-    def test_every_written_entry_is_an_entry(self, monkeypatch):
-        texts = written_entries(monkeypatch, lr.parse_bibliography(NATBIB))
+    def test_every_written_entry_is_an_entry(self, in_memory_page):
+        texts = written_entries(in_memory_page, lr.parse_bibliography(NATBIB))
         assert all(rs.is_entry(para(t)) for t in texts)
 
-    def test_the_list_has_a_span(self, monkeypatch):
-        texts = written_entries(monkeypatch, lr.parse_bibliography(NATBIB))
+    def test_the_list_has_a_span(self, in_memory_page):
+        texts = written_entries(in_memory_page, lr.parse_bibliography(NATBIB))
         page = body(2) + [block("ref", "heading_1", "References")]
         page += [block(f"e{i}", "paragraph", t) for i, t in enumerate(texts)]
         assert rs.list_spans(page) == [(4, 8)]
 
-    def test_back_matter_stripping_leaves_it_alone(self, monkeypatch,
-                                                   in_memory_page):
-        texts = written_entries(monkeypatch, lr.parse_bibliography(NATBIB))
+    def test_back_matter_stripping_leaves_it_alone(self, in_memory_page):
+        texts = written_entries(in_memory_page, lr.parse_bibliography(NATBIB))
         page = in_memory_page(
-            [{k: v for k, v in b.items() if k != "id"}
+            [unsaved(b)
              for b in body() + [block("ref", "heading_1", "References")]
              + [block(f"e{i}", "paragraph", t) for i, t in enumerate(texts)]])
         report = sb.strip_backmatter(page.page_id, apply=True)
@@ -190,10 +150,10 @@ class TestReadingTheListBack:
     """`ref_ids_from_texts` maps blocks already on the page to their entries by
     the label each opens with. It has to read the label exactly as written."""
 
-    def test_every_written_entry_maps_to_its_block(self, monkeypatch):
+    def test_every_written_entry_maps_to_its_block(self, in_memory_page):
         entries = [{"num": n, "label": label, "text": f"Author {n}. A title."}
                    for n, label in enumerate(LABELS, 1)]
-        texts = written_entries(monkeypatch, entries)
+        texts = written_entries(in_memory_page, entries)
         found = lr.ref_ids_from_texts({f"b{i}": t for i, t in enumerate(texts)}, entries)
         assert found == {1: "b0", 2: "b1", 3: "b2"}
 
@@ -201,49 +161,50 @@ class TestReadingTheListBack:
 NOW = "2099-01-01T00:00:00.000Z"    # never older than the healer's age gate
 
 
-def wire(monkeypatch, fake, html):
-    """Point both healers at `fake`, and the source fetch at `html`."""
-    monkeypatch.setattr(time, "sleep", lambda _s: None)
-    monkeypatch.setattr(notion_api, "transport", fake)
-    monkeypatch.setattr(lr.vs, "fetch_blocks", fake.live)
-    monkeypatch.setattr(lr, "notion", fake.api)
+def wire(monkeypatch, html):
+    """Point the source fetch at `html`."""
     monkeypatch.setattr(ef, "arxiv_id_from_page", lambda _p: "2401.12345")
     monkeypatch.setattr(ef, "fetch_html", lambda _a: (html, "https://example.org/"))
+
+
+def cycle(page_id):
+    """Back-matter stripping, then the reference healer, as a healer cycle
+    runs them."""
+    return (sb.strip_backmatter(page_id, apply=True),
+            lr.heal_references(page_id, apply=True, created_time=NOW))
 
 
 class TestTheHealerCycleSettles:
     """Back-matter stripping, then the reference healer, as one healer cycle runs
     them — against a page held in memory instead of Notion."""
 
-    def cycle(self):
-        return (sb.strip_backmatter("page", apply=True),
-                lr.heal_references("page", apply=True, created_time=NOW))
-
-    def test_a_list_written_once_stays(self, monkeypatch):
-        fake = FakeNotion(body())
-        wire(monkeypatch, fake, NATBIB)
-        _, first = self.cycle()
+    def test_a_list_written_once_stays(self, monkeypatch, in_memory_page):
+        page = in_memory_page(body())
+        wire(monkeypatch, NATBIB)
+        _, first = cycle(page.page_id)
         assert first["refs"] == "injected 3"
+        written = live(page.page_id)
         for _ in range(3):
-            stripped, healed = self.cycle()
+            stripped, healed = cycle(page.page_id)
             assert stripped["archived"] == 0
             assert healed["refs"] == "already present"
-        assert fake.appends == 1
+        assert live(page.page_id) == written
 
-    def test_a_list_already_written_mangled_is_replaced_once(self, monkeypatch):
+    def test_a_list_already_written_mangled_is_replaced_once(
+            self, monkeypatch, in_memory_page):
         # What the old parser wrote: the label lost its year's closing bracket.
         mangled = [block("old-ref", "heading_1", "References")] + [
             block(f"old{i}", "paragraph", f"[{label[:-1]}] Author {i}. A title.")
             for i, label in enumerate(LABELS)]
-        fake = FakeNotion(body() + mangled)
-        wire(monkeypatch, fake, NATBIB)
-        stripped, healed = self.cycle()
+        page = in_memory_page(body() + mangled)
+        wire(monkeypatch, NATBIB)
+        stripped, healed = cycle(page.page_id)
         assert stripped["archived"] == len(mangled)
         assert healed["refs"] == "injected 3"
-        stripped, healed = self.cycle()
+        stripped, healed = cycle(page.page_id)
         assert (stripped["archived"], healed["refs"]) == (0, "already present")
-        live = [rs.block_text(b) for b in fake.live()]
-        assert live[-3].startswith("[Doe et al. [2021]] ")
+        texts = [rs.block_text(b) for b in live(page.page_id)]
+        assert texts[-3].startswith("[Doe et al. [2021]] ")
 
 
 class TestAuthorYearCitationsAreLinked:
@@ -271,11 +232,12 @@ class TestAuthorYearCitationsAreLinked:
     def test_a_non_breaking_space_in_the_body_still_matches(self):
         assert self.citations_linked("앞선 연구 (Doe et\xa0al., 2021)에서 보였다.") == 1
 
-    def test_the_healer_links_them_when_it_writes_the_list(self, monkeypatch):
+    def test_the_healer_links_them_when_it_writes_the_list(
+            self, monkeypatch, in_memory_page):
         cited = block("c", "paragraph", "앞선 연구 (Roe and Poe, 2019)를 따른다.")
-        fake = FakeNotion(body() + [cited])
-        wire(monkeypatch, fake, NATBIB)
-        report = lr.heal_references("page", apply=True, created_time=NOW)
+        page = in_memory_page(body() + [cited])
+        wire(monkeypatch, NATBIB)
+        report = lr.heal_references(page.page_id, apply=True, created_time=NOW)
         assert (report["refs"], report["author_year_linked"]) == ("injected 3", 1)
 
 
@@ -306,52 +268,60 @@ class TestTheWriterWritesOnlyWhatTheBoundaryReads:
                       "Doe [n.d.]", "Invented", "see below", "홍길동 [2020]"]:
             assert not rs.is_label(label), label
 
-    def test_a_label_it_would_refuse_is_written_as_the_entry_number(self, monkeypatch):
-        texts = written_entries(monkeypatch, lr.parse_bibliography(SOME_LONG))
+    def test_a_label_it_would_refuse_is_written_as_the_entry_number(
+            self, in_memory_page):
+        texts = written_entries(in_memory_page,
+                                lr.parse_bibliography(SOME_LONG))
         assert texts[0].startswith("[1] Jane Doe1.")
         assert texts[3].startswith("[Doe4 et al. [2014]] Jane Doe4.")
 
-    def test_every_written_entry_is_read_back(self, monkeypatch):
+    def test_every_written_entry_is_read_back(self, in_memory_page):
         entries = lr.parse_bibliography(SOME_LONG)
-        texts = written_entries(monkeypatch, entries)
+        texts = written_entries(in_memory_page, entries)
         found = lr.ref_ids_from_texts({f"b{i}": t for i, t in enumerate(texts)}, entries)
         assert len(found) == len(entries)
 
-    def test_a_list_with_some_long_labels_settles(self, monkeypatch):
-        fake = FakeNotion(body(30))
-        wire(monkeypatch, fake, SOME_LONG)
-        for _ in range(4):
-            sb.strip_backmatter("page", apply=True)
-            lr.heal_references("page", apply=True, created_time=NOW)
-        assert fake.appends == 1
-        assert rs.list_spans(fake.live()) == [(60, 71)]
+    def test_a_list_with_some_long_labels_settles(self, monkeypatch,
+                                                  in_memory_page):
+        page = in_memory_page(body(30))
+        wire(monkeypatch, SOME_LONG)
+        cycle(page.page_id)
+        written = live(page.page_id)
+        for _ in range(3):
+            cycle(page.page_id)
+        assert live(page.page_id) == written
+        assert rs.list_spans(written) == [(60, 71)]
 
     # An English bibliography that gives three authors' names in Hangul: no label
     # can make those entries readable, so the list cannot be written at all.
     HANGUL = natbib_list([f"Doe{n} et&nbsp;al. [20{10 + n}]" for n in range(1, 11)],
                          author="Jane Doe{n} and 홍길동.")
 
-    def test_a_list_the_boundary_cannot_read_is_never_written(self, monkeypatch):
-        fake = FakeNotion(body(30))
-        wire(monkeypatch, fake, self.HANGUL)
+    def test_a_list_the_boundary_cannot_read_is_never_written(
+            self, monkeypatch, in_memory_page):
+        page = in_memory_page(body(30))
+        before = live(page.page_id)
+        wire(monkeypatch, self.HANGUL)
         for _ in range(4):
-            sb.strip_backmatter("page", apply=True)
-            report = lr.heal_references("page", apply=True, created_time=NOW)
-        assert (fake.appends, report["refs"]) == (0, "not written")
+            _, report = cycle(page.page_id)
+        assert report["refs"] == "not written"
+        assert live(page.page_id) == before
 
-    def test_force_does_not_trade_a_list_for_nothing(self, monkeypatch):
-        texts = written_entries(monkeypatch, lr.parse_bibliography(NATBIB))
-        fake = FakeNotion(body() + [block("ref", "heading_1", "References")]
-                          + [block(f"e{i}", "paragraph", t) for i, t in enumerate(texts)])
-        wire(monkeypatch, fake, self.HANGUL)
-        assert lr.link_page("page", apply=True, force=True)["refs"] == "not written"
-        assert len(rs.list_spans(fake.live())) == 1
+    def test_force_does_not_trade_a_list_for_nothing(self, monkeypatch,
+                                                     in_memory_page):
+        texts = written_entries(in_memory_page, lr.parse_bibliography(NATBIB))
+        page = in_memory_page(
+            body() + [block("ref", "heading_1", "References")]
+            + [block(f"e{i}", "paragraph", t) for i, t in enumerate(texts)])
+        wire(monkeypatch, self.HANGUL)
+        assert lr.link_page(page.page_id, apply=True,
+                            force=True)["refs"] == "not written"
+        assert len(rs.list_spans(live(page.page_id))) == 1
 
-    def test_the_injector_refuses_it_whoever_calls_it(self, monkeypatch):
-        import pytest
+    def test_the_injector_refuses_it_whoever_calls_it(self, in_memory_page):
         for html in (self.HANGUL, natbib_list(["Doe [2021]", "Roe [2022]"])):
             with pytest.raises(lr.UnreadableList):
-                written_entries(monkeypatch, lr.parse_bibliography(html))
+                written_entries(in_memory_page, lr.parse_bibliography(html))
 
 
 TWENTY = natbib_list([f"Doe{n} et&nbsp;al. [20{10 + n % 10}]" for n in range(1, 21)])
@@ -364,8 +334,8 @@ def mangled_list(html):
         for i, e in enumerate(lr.parse_bibliography(html))]
 
 
-def headings_named_references(fake):
-    return [b["id"] for b in fake.live() if rs.block_text(b) == "References"]
+def headings_named_references(page_id):
+    return [b["id"] for b in live(page_id) if rs.block_text(b) == "References"]
 
 
 class TestAListWeWroteButCannotRead:
@@ -374,62 +344,61 @@ class TestAListWeWroteButCannotRead:
     and the injector sees a heading it cannot parse, so the broken list stayed
     for good. It is recognised by its text instead, and replaced."""
 
-    def test_one_longer_than_half_the_page_is_replaced(self, monkeypatch):
-        fake = FakeNotion(body(6) + mangled_list(TWENTY))
-        wire(monkeypatch, fake, TWENTY)
-        stripped = sb.strip_backmatter("page", apply=True)
-        healed = lr.heal_references("page", apply=True, created_time=NOW)
+    def test_one_longer_than_half_the_page_is_replaced(self, monkeypatch,
+                                                       in_memory_page):
+        page = in_memory_page(body(6) + mangled_list(TWENTY))
+        wire(monkeypatch, TWENTY)
+        stripped, healed = cycle(page.page_id)
         assert "refused" in stripped
         assert (healed["refs"], healed["replaced"]) == ("injected 20", 21)
-        assert len(headings_named_references(fake)) == 1
-        assert rs.list_spans(fake.live()) == [(12, 33)]
+        assert len(headings_named_references(page.page_id)) == 1
+        written = live(page.page_id)
+        assert rs.list_spans(written) == [(12, 33)]
         for _ in range(2):
-            stripped = sb.strip_backmatter("page", apply=True)
-            healed = lr.heal_references("page", apply=True, created_time=NOW)
+            stripped, healed = cycle(page.page_id)
             assert (stripped["archived"], healed["refs"]) == (0, "already present")
-        assert fake.appends == 1
+        assert live(page.page_id) == written
 
-    def test_force_replaces_it_instead_of_adding_a_second(self, monkeypatch):
-        fake = FakeNotion(body(6) + mangled_list(TWENTY))
-        wire(monkeypatch, fake, TWENTY)
-        lr.link_page("page", apply=True, force=True)
-        assert len(headings_named_references(fake)) == 1
+    def test_force_replaces_it_instead_of_adding_a_second(self, monkeypatch,
+                                                          in_memory_page):
+        page = in_memory_page(body(6) + mangled_list(TWENTY))
+        wire(monkeypatch, TWENTY)
+        lr.link_page(page.page_id, apply=True, force=True)
+        assert len(headings_named_references(page.page_id)) == 1
 
-    def test_only_the_entries_are_taken_down(self, monkeypatch):
+    def test_only_the_entries_are_taken_down(self, monkeypatch, in_memory_page):
         # A translation appended below a list placed before it arrived can open
         # with a paragraph; it sits under the list's heading and is not the list.
         after = block("after", "paragraph", SENTENCE * 20)
-        fake = FakeNotion(body(6) + mangled_list(TWENTY) + [after])
-        wire(monkeypatch, fake, TWENTY)
-        lr.heal_references("page", apply=True, created_time=NOW)
-        live = {b["id"] for b in fake.live()}
-        assert "after" in live and not live & {"old-ref", "old0", "old19"}
+        page = in_memory_page(body(6) + mangled_list(TWENTY) + [after])
+        wire(monkeypatch, TWENTY)
+        lr.heal_references(page.page_id, apply=True, created_time=NOW)
+        ids = {b["id"] for b in live(page.page_id)}
+        assert "after" in ids and not ids & {"old-ref", "old0", "old19"}
 
-    def test_a_list_that_is_not_ours_is_left_alone(self, monkeypatch):
+    def test_a_list_that_is_not_ours_is_left_alone(self, monkeypatch,
+                                                   in_memory_page):
         translated = [block("ref", "heading_1", "References")] + [
             block(f"t{n}", "paragraph", f"[{n}] 제인 도{n} 그리고 앤 투. 지어낸 제목 {n}.")
             for n in range(1, 21)]
-        fake = FakeNotion(body(6) + translated)
-        wire(monkeypatch, fake, TWENTY)
-        healed = lr.heal_references("page", apply=True, created_time=NOW)
+        page = in_memory_page(body(6) + translated)
+        before = live(page.page_id)
+        wire(monkeypatch, TWENTY)
+        healed = lr.heal_references(page.page_id, apply=True, created_time=NOW)
         assert healed["refs"] == "already present (unparsed)"
-        assert fake.appends == 0 and len(fake.live()) == 33
+        assert live(page.page_id) == before
 
-    def test_nothing_is_written_when_the_old_list_will_not_go(self, monkeypatch):
-        fake = FakeNotion(body(6) + mangled_list(TWENTY))
-        api = fake.api
-
-        def refuse_one(method, path, body=None, **kw):
-            if path == "/blocks/old7":
-                raise RuntimeError("409 conflict")
-            return api(method, path, body, **kw)
-        wire(monkeypatch, fake, TWENTY)
-        monkeypatch.setattr(lr, "notion", refuse_one)
-        healed = lr.heal_references("page", apply=True, created_time=NOW)
+    def test_nothing_is_written_when_the_old_list_will_not_go(
+            self, monkeypatch, in_memory_page):
+        page = in_memory_page(body(6) + mangled_list(TWENTY))
+        seeded = {b["id"] for b in live(page.page_id)}
+        page.fail_when("conflict", lambda method, path: path == "/blocks/old7")
+        wire(monkeypatch, TWENTY)
+        healed = lr.heal_references(page.page_id, apply=True, created_time=NOW)
         assert "stopped with 14 block(s) left" in healed["error"]
-        assert fake.appends == 0
+        assert {b["id"] for b in live(page.page_id)} <= seeded
         # The heading is archived last, so the next run still finds the rest.
-        assert headings_named_references(fake) == ["old-ref"]
+        assert headings_named_references(page.page_id) == ["old-ref"]
 
     def test_an_entry_cut_off_at_the_block_limit_is_still_ours(self):
         long_text = "Jane Doe and Ann Two. " + "An invented title that runs on. " * 80
@@ -469,15 +438,16 @@ class TestAnAmbiguousAuthorYearIsNotLinked:
         assert linked == 1
 
 
-def citation_target(fake):
-    """The block the body's author-year citation links to."""
-    cited = next(b for b in fake.blocks if b["id"] == "c")
+def citation_target(page_id):
+    """The block the body's author-year citation links to, without dashes."""
+    cited = next(b for b in live(page_id) if b["id"] == "c")
     url = next(s["href"] for s in cited["paragraph"]["rich_text"] if s.get("href"))
     return url.rsplit("#", 1)[1]
 
 
-def live_ids(fake):
-    return {b["id"] for b in fake.live()}
+def live_ids(page_id):
+    """The ids of the page's blocks, without dashes."""
+    return {b["id"].replace("-", "") for b in live(page_id)}
 
 
 class TestAuthorYearLinksFollowARebuiltList:
@@ -486,49 +456,57 @@ class TestAuthorYearLinksFollowARebuiltList:
     author-year citation in the body pointed at an archived block, which reads
     exactly like a working link until it is clicked."""
 
-    def linked_page(self, monkeypatch):
-        fake = FakeNotion(body() + [block("c", "paragraph",
-                                          "앞선 연구 (Roe and Poe, 2019)를 따른다.")])
-        wire(monkeypatch, fake, NATBIB)
-        report = lr.heal_references("page", apply=True, created_time=NOW)
+    def linked_page(self, monkeypatch, in_memory_page):
+        page = in_memory_page(body() + [block(
+            "c", "paragraph", "앞선 연구 (Roe and Poe, 2019)를 따른다.")])
+        wire(monkeypatch, NATBIB)
+        report = lr.heal_references(page.page_id, apply=True, created_time=NOW)
         assert report["author_year_linked"] == 1
-        return fake
+        return page.page_id
 
-    def translation_below(self, fake):
+    def translation_below(self, page_id):
         # The rest of the translation arrived after the list had been written.
         for n in range(7, 13):
-            fake.blocks += [block(f"h{n}", "heading_1", f"{n} Section {n} (섹션 {n})"),
-                            block(f"b{n}", "paragraph", SENTENCE * 20)]
+            notion_api.append(page_id, [
+                unsaved(block(f"h{n}", "heading_1",
+                              f"{n} Section {n} (섹션 {n})")),
+                unsaved(block(f"b{n}", "paragraph", SENTENCE * 20))])
 
-    def test_force_repoints_them(self, monkeypatch):
-        fake = self.linked_page(monkeypatch)
-        before = citation_target(fake)
-        report = lr.link_page("page", apply=True, force=True)
+    def test_force_repoints_them(self, monkeypatch, in_memory_page):
+        page_id = self.linked_page(monkeypatch, in_memory_page)
+        before = citation_target(page_id)
+        report = lr.link_page(page_id, apply=True, force=True)
         assert report["author_year_linked"] == 1
-        assert citation_target(fake) != before
-        assert citation_target(fake) in live_ids(fake)
+        assert citation_target(page_id) != before
+        assert citation_target(page_id) in live_ids(page_id)
 
-    def test_a_link_already_on_its_entry_is_left_alone(self, monkeypatch):
-        fake = self.linked_page(monkeypatch)
-        before = citation_target(fake)
-        assert lr.link_page("page", apply=True, relink=True)["author_year_linked"] == 0
-        assert citation_target(fake) == before
+    def test_a_link_already_on_its_entry_is_left_alone(self, monkeypatch,
+                                                       in_memory_page):
+        page_id = self.linked_page(monkeypatch, in_memory_page)
+        before = citation_target(page_id)
+        assert lr.link_page(page_id, apply=True,
+                            relink=True)["author_year_linked"] == 0
+        assert citation_target(page_id) == before
 
-    def test_the_healer_leaves_a_readable_list_where_it_is(self, monkeypatch):
+    def test_the_healer_leaves_a_readable_list_where_it_is(self, monkeypatch,
+                                                           in_memory_page):
         # The boundary still reads this list; only `_find_refs_heading`, which
         # counts paragraphs to the end of the page, does not. Replacing it is not
         # the healer's job, and doing so stranded the links already made.
-        fake = self.linked_page(monkeypatch)
-        self.translation_below(fake)
-        assert rs.list_spans(fake.live()) == [(13, 17)]
-        report = lr.heal_references("page", apply=True, created_time=NOW)
-        assert "replaced" not in report and fake.appends == 1
-        assert citation_target(fake) in live_ids(fake)
+        page_id = self.linked_page(monkeypatch, in_memory_page)
+        self.translation_below(page_id)
+        assert rs.list_spans(live(page_id)) == [(13, 17)]
+        written = headings_named_references(page_id)
+        report = lr.heal_references(page_id, apply=True, created_time=NOW)
+        assert "replaced" not in report
+        assert headings_named_references(page_id) == written
+        assert citation_target(page_id) in live_ids(page_id)
 
-    def test_force_rebuilds_it_and_repoints_them(self, monkeypatch):
-        fake = self.linked_page(monkeypatch)
-        self.translation_below(fake)
-        report = lr.link_page("page", apply=True, force=True)
+    def test_force_rebuilds_it_and_repoints_them(self, monkeypatch,
+                                                 in_memory_page):
+        page_id = self.linked_page(monkeypatch, in_memory_page)
+        self.translation_below(page_id)
+        report = lr.link_page(page_id, apply=True, force=True)
         assert report["replaced"] == 4
-        assert len(headings_named_references(fake)) == 1
-        assert citation_target(fake) in live_ids(fake)
+        assert len(headings_named_references(page_id)) == 1
+        assert citation_target(page_id) in live_ids(page_id)

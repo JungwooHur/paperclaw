@@ -327,6 +327,19 @@ What Notion answered at `2022-06-28`:
   elements than were written, and with a span longer than a write takes, so
   compare text, not span counts.
 
+### A reference list cut short
+
+An append is not sent again, so a failed append of the reference list can
+leave it cut. Unless the page reads back holding every entry, the injector
+raises `ListCutShortError`, and `link_page` writes `cut_lists/<page id without
+dashes>.json` here, holding the page and the entries known to have landed; the
+Nature injector writes none, its failure naming what landed. Only a page with
+that record is recovered: the next `link_page` appends the missing entries after the
+last one when the paragraphs below the References heading are the source's
+first entries and none of the rest is below it, links a whole list, and
+otherwise leaves the page. Each removes the record, except a completion cut
+again; the healer prints a removal without a completion.
+
 ### Testing a script on the in-memory page
 
 `tests/in_memory_page.py` holds `InMemoryPage`, a transport for `notion_api`
@@ -355,9 +368,14 @@ read such content.
   returned or the error raised, never on the order of requests.
 - `page.fail_next(kind, applied=False)` makes the next request fail as
   `"rate_limit"` (429 with a stated wait, never applied), `"server_error"`
-  (503) or `"dropped"` (no answer); `applied=True` applies it first.
-  `page.fail_next_append(kind, applied=False)` fails the next append alike,
-  answering the requests before it. An `append` failed so raises
+  (503), `"dropped"` (no answer) or `"conflict"` (409 `conflict_error`, never
+  applied); `applied=True` applies it first.
+  `page.fail_next_append(kind, applied=False)` fails the next append alike, and
+  `page.fail_when(kind, matches, applied=False)` the first request
+  `matches(method, path)` accepts (`nth_append(n)`: the n-th append), each
+  answering the requests before it. Failures set one after another wait in
+  that order, a request meeting the first that accepts it. An `append` failed
+  so raises
   `OutcomeUnknown`, with its blocks absent or present.
 - It refuses as Notion does, with `Refused`: the limits above, a page
   updated through the blocks endpoint, a write to an archived block or page,

@@ -78,14 +78,12 @@ def heal_page(page_id: str, max_ref: int, apply: bool = False) -> dict:
     the tests.
     """
     import re
-    import time
 
+    import notion_api
     import reference_section
-    import verify_sections as vs
-    from translate_fulltext import notion
 
     bare = lambda text: re.sub(r"[\[\]\s]", "", text)
-    blocks = vs.fetch_blocks(page_id)
+    blocks = notion_api.children(page_id)
     rep = {"page": page_id, "blocks": 0, "citations": 0}
     for block in reference_section.body_blocks(blocks):
         kind = block["type"]
@@ -114,8 +112,7 @@ def heal_page(page_id: str, max_ref: int, apply: bool = False) -> dict:
         rep["blocks"] += 1
         rep["citations"] += hits
         if apply:
-            notion("PATCH", f"/blocks/{block['id']}", {kind: {"rich_text": out}})
-            time.sleep(0.25)
+            notion_api.update_block(block["id"], {kind: {"rich_text": out}})
     return rep
 
 

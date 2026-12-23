@@ -13,6 +13,7 @@ import pytest
 import extract_paper_figures as ef
 import extract_paper_tables as et
 import link_references as lr
+import notion_api
 import verify_sections as vs
 
 
@@ -325,7 +326,6 @@ class TestNothingRepairsThemOnItsOwn:
         def refuse(*_a, **_k):
             raise AssertionError("wrote to Notion")
         monkeypatch.setattr(translate_fulltext, "notion", refuse)
-        monkeypatch.setattr(lr, "notion", refuse)
 
     def test_the_figure_healer_leaves_its_figures_alone(self, monkeypatch):
         self.no_writes(monkeypatch)
@@ -334,14 +334,14 @@ class TestNothingRepairsThemOnItsOwn:
         monkeypatch.setattr(vs, "fetch_blocks", lambda _p: page)
         assert ef.heal_figures("page", apply=True)["skipped_existing"] is True
 
-    def test_the_reference_healer_leaves_its_list_alone(self, monkeypatch):
+    def test_the_reference_healer_leaves_its_list_alone(self, in_memory_page):
         import datetime
 
-        self.no_writes(monkeypatch)
-        page = BODY + [heading("refs", "References")] + [
+        page = in_memory_page(BODY + [heading("refs", "References")] + [
             para(f"r{n}", f"[{n}] A. Author. Planning on a 5×55\\times 5 grid, "
-                          f"part {n}. In Venue, 2020.") for n in range(1, 4)]
-        monkeypatch.setattr(vs, "fetch_blocks", lambda _p: page)
+                          f"part {n}. In Venue, 2020.") for n in range(1, 4)])
+        before = notion_api.children(page.page_id)
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        rep = lr.heal_references("page", apply=True, created_time=now)
+        rep = lr.heal_references(page.page_id, apply=True, created_time=now)
         assert rep["refs"] == "already present"
+        assert notion_api.children(page.page_id) == before

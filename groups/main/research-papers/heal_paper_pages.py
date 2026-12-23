@@ -143,6 +143,24 @@ def _skipped_pages() -> set:
     return out
 
 
+def report_references(pid: str, rf: dict) -> None:
+    """Prints the line for `rf`, `heal_references`' report on page `pid`, when
+    it placed, completed or refused a list, or removed a record of a cut list
+    (`link_references.cut_record`) without completing it; nothing
+    otherwise."""
+    if str(rf.get("refs", "")).startswith(
+            ("injected", "would inject", "completed", "would complete")):
+        replaced = (f", replacing {rf['replaced']} block(s) of the old list"
+                    if rf.get("replaced") else "")
+        print(f"  {pid}: REFERENCES {rf['refs']} entries, "
+              f"{rf.get('sections_linked', 0)} section(s) linked{replaced}")
+    elif rf.get("refs") == "not written":
+        print(f"  {pid}: REFERENCES not written: {rf.get('warning')}",
+              file=sys.stderr)
+    elif rf.get("record"):
+        print(f"  {pid}: REFERENCES cut-list record {rf['record']}")
+
+
 def heal(pages, apply):
     healed = 0
     skip = _skipped_pages()
@@ -244,15 +262,7 @@ def heal(pages, apply):
         try:
             _rf = heal_references(pid, apply=apply)
             n_ref = _rf.get("slots_linked") or 0
-            if str(_rf.get("refs", "")).startswith(("injected", "would inject")):
-                replaced = (f", replacing {_rf['replaced']} block(s) of the old list"
-                            if _rf.get("replaced") else "")
-                print(f"  {pid}: REFERENCES {_rf['refs']} entries, "
-                      f"{_rf.get('sections_linked', 0)} section(s) linked{replaced}")
-            elif _rf.get("refs") == "not written":
-                # A refusal read by nobody looks exactly like a page with no work.
-                print(f"  {pid}: REFERENCES not written: {_rf.get('warning')}",
-                      file=sys.stderr)
+            report_references(pid, _rf)
         except Exception as e:
             print(f"  {pid}: reference-heal error {type(e).__name__}: {e}",
                   file=sys.stderr)

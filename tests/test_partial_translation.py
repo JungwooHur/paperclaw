@@ -296,40 +296,46 @@ class TestTheListWaitsForTheText:
     """The clear leaves a page empty for as long as translation takes; the
     reference list must not be placed on it in that time."""
 
-    def test_a_page_with_no_body_is_deferred_before_any_source_is_fetched(self, monkeypatch):
-        monkeypatch.setattr(lr.vs, "fetch_blocks", lambda _: IMAGES_ONLY)
+    def test_a_page_with_no_body_is_deferred_before_any_source_is_fetched(
+            self, monkeypatch, in_memory_page):
+        page = in_memory_page(IMAGES_ONLY)
 
         def no_network(*_):
             raise AssertionError("fetched the source for a page with no body")
         monkeypatch.setattr(ef, "arxiv_id_from_page", no_network)
-        assert lr.link_page("p", apply=True)["deferred"]
+        assert lr.link_page(page.page_id, apply=True)["deferred"]
 
-    def test_a_page_holding_only_the_opening_is_deferred_too(self, monkeypatch):
+    def test_a_page_holding_only_the_opening_is_deferred_too(
+            self, monkeypatch, in_memory_page):
         # A thousand characters is not the paper: an upload that pauses after its
         # first sections already has them, and a list placed then ends up above
         # the rest of the text.
-        monkeypatch.setattr(lr.vs, "fetch_blocks", lambda _: STUB)
+        page = in_memory_page(STUB)
         monkeypatch.setattr(ef, "arxiv_id_from_page", lambda _: None)
-        assert lr.link_page("p", apply=True)["deferred"]
+        assert lr.link_page(page.page_id, apply=True)["deferred"]
 
-    def test_a_fresh_page_with_its_first_few_hundred_characters_is_deferred(self, monkeypatch):
+    def test_a_fresh_page_with_its_first_few_hundred_characters_is_deferred(
+            self, monkeypatch, in_memory_page):
         # No figures are placed yet at that point, so the fragment rule cannot fire:
         # the body bar is what holds the list back.
-        monkeypatch.setattr(lr.vs, "fetch_blocks", lambda _: page(sections=2, chars=350))
+        held = in_memory_page(page(sections=2, chars=350))
         monkeypatch.setattr(ef, "arxiv_id_from_page", lambda _: None)
-        assert lr.link_page("p", apply=True)["deferred"]
+        assert lr.link_page(held.page_id, apply=True)["deferred"]
 
-    def test_a_translated_page_is_not_deferred(self, monkeypatch):
-        monkeypatch.setattr(lr.vs, "fetch_blocks", lambda _: DONE)
+    def test_a_translated_page_is_not_deferred(self, monkeypatch,
+                                               in_memory_page):
+        page = in_memory_page(DONE)
         monkeypatch.setattr(ef, "arxiv_id_from_page", lambda _: None)
-        assert "deferred" not in lr.link_page("p", apply=False)
+        assert "deferred" not in lr.link_page(page.page_id, apply=False)
 
-    def test_relinking_an_existing_list_is_not_deferred(self, monkeypatch):
+    def test_relinking_an_existing_list_is_not_deferred(self, monkeypatch,
+                                                        in_memory_page):
         # Relinking adds no list, so it has nothing to wait for — even on a page
         # that does not read as finished.
-        monkeypatch.setattr(lr.vs, "fetch_blocks", lambda _: STUB + references())
+        page = in_memory_page(STUB + references())
         monkeypatch.setattr(ef, "arxiv_id_from_page", lambda _: None)
-        assert "deferred" not in lr.link_page("p", apply=False, relink=True)
+        assert "deferred" not in lr.link_page(page.page_id, apply=False,
+                                              relink=True)
 
 
 OLD_PAGE = "2026-01-01T00:00:00.000Z"
@@ -339,32 +345,40 @@ class TestAClearedPageGetsItsListBack:
     """An old page loses its reference list to a clear; the healer, which only
     places lists on pages from the last week, must still put it back."""
 
-    def heal(self, monkeypatch, tmp_path, records):
-        monkeypatch.setattr(cp, "CLEARED_DIR", str(tmp_path))
-        for name in records:
-            (tmp_path / name).write_text("{}")
-        monkeypatch.setattr(lr, "link_page",
-                            lambda pid, apply=False, blocks=None: {"linked": pid})
+    def heal(self, monkeypatch, tmp_path, in_memory_page, records):
+        """Heals the page; `{page}` in a record's name stands for its id."""
         # A page translated as long ago as it was made: the translation's own age
         # (tests/test_reference_list_age.py) cannot rescue it either.
-        old = [dict(b, created_time=OLD_PAGE) for b in DONE]
-        monkeypatch.setattr(lr.vs, "fetch_blocks", lambda _: old)
+        page = in_memory_page([dict(b, created_time=OLD_PAGE) for b in DONE])
+        self.page_id = page.page_id
+        monkeypatch.setattr(cp, "CLEARED_DIR", str(tmp_path))
+        for name in records:
+            (tmp_path / name.format(page=page.page_id.replace("-", ""))
+             ).write_text("{}")
+        monkeypatch.setattr(lr, "link_page",
+                            lambda pid, apply=False, blocks=None: {"linked": pid})
         monkeypatch.setattr(cp, "_me_id", lambda: ME)
-        return lr.heal_references("abc-123", created_time=OLD_PAGE)
+        return lr.heal_references(page.page_id, created_time=OLD_PAGE)
 
-    def test_an_old_page_cleared_this_week_is_healed_like_a_new_one(self, monkeypatch, tmp_path):
-        rep = self.heal(monkeypatch, tmp_path, [f"abc123-{int(time.time()) - 3600}.json"])
-        assert rep == {"linked": "abc-123"}
+    def test_an_old_page_cleared_this_week_is_healed_like_a_new_one(
+            self, monkeypatch, tmp_path, in_memory_page):
+        rep = self.heal(monkeypatch, tmp_path, in_memory_page,
+                        [f"{{page}}-{int(time.time()) - 3600}.json"])
+        assert rep == {"linked": self.page_id}
 
-    def test_an_old_page_never_cleared_is_still_skipped(self, monkeypatch, tmp_path):
-        rep = self.heal(monkeypatch, tmp_path, [f"other1-{int(time.time())}.json"])
+    def test_an_old_page_never_cleared_is_still_skipped(
+            self, monkeypatch, tmp_path, in_memory_page):
+        rep = self.heal(monkeypatch, tmp_path, in_memory_page,
+                        [f"other1-{int(time.time())}.json"])
         assert "skipped" in rep
 
-    def test_a_clear_long_ago_still_counts(self, monkeypatch, tmp_path):
+    def test_a_clear_long_ago_still_counts(self, monkeypatch, tmp_path,
+                                           in_memory_page):
         # The run after the clear may have failed, and the paper be re-sent weeks
         # later onto a page that is now empty and so leaves no new record.
-        rep = self.heal(monkeypatch, tmp_path, [f"abc123-{int(time.time()) - 30 * 86400}.json"])
-        assert rep == {"linked": "abc-123"}
+        rep = self.heal(monkeypatch, tmp_path, in_memory_page,
+                        [f"{{page}}-{int(time.time()) - 30 * 86400}.json"])
+        assert rep == {"linked": self.page_id}
 
 
 class TestPdfFiguresWaitForTheText:

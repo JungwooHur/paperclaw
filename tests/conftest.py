@@ -20,15 +20,19 @@ if SCRIPTS not in sys.path:
 
 
 @pytest.fixture
-def in_memory_page(monkeypatch):
+def in_memory_page(monkeypatch, tmp_path):
     """A factory that installs an `InMemoryPage` holding the blocks and
     properties it is given as Notion for `notion_api`, with every wait of the
-    client skipped."""
+    client skipped and `link_references.CUT_LISTS_DIR` under the test's
+    `tmp_path`."""
+    import link_references
     import notion_api
     from in_memory_page import InMemoryPage
 
     monkeypatch.setattr(notion_api, "time", types.SimpleNamespace(
         monotonic=time.monotonic, sleep=lambda seconds: None))
+    monkeypatch.setattr(link_references, "CUT_LISTS_DIR",
+                        str(tmp_path / "cut_lists"))
 
     def install(blocks=(), properties=None):
         page = InMemoryPage(blocks, properties)

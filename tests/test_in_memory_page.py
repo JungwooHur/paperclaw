@@ -2,7 +2,7 @@
 import pytest
 
 import notion_api
-from in_memory_page import para, plain, text, texts
+from in_memory_page import nth_append, para, plain, text, texts
 
 
 def stored(answer):
@@ -686,3 +686,51 @@ class TestFailingTheNextRequest:
         page = in_memory_page()
         with pytest.raises(ValueError):
             page.fail_next("timeout-ish")
+
+
+class TestFailingAChosenRequest:
+
+    def test_the_first_request_it_accepts_fails(self, in_memory_page):
+        page = in_memory_page([para(text("a"))])
+        blk, = notion_api.children(page.page_id)
+        page.fail_when("conflict", lambda method, path: method == "PATCH")
+        assert texts(notion_api.children(page.page_id)) == ["a"]
+        with pytest.raises(notion_api.Refused):
+            notion_api.update_block(blk["id"], {"paragraph": {
+                "rich_text": [text("b")]}})
+        assert texts(notion_api.children(page.page_id)) == ["a"]
+
+    def test_a_conflict_is_refused_at_once(self, in_memory_page):
+        page = in_memory_page()
+        page.fail_when("conflict", lambda method, path: True)
+        with pytest.raises(notion_api.Refused) as err:
+            page.send("GET", "/users/me", None)
+        assert (err.value.status, err.value.code) == (409, "conflict_error")
+        assert page.send("GET", "/users/me", None)["type"] == "bot"
+
+    def test_a_conflict_cannot_have_applied(self, in_memory_page):
+        page = in_memory_page()
+        with pytest.raises(ValueError):
+            page.fail_when("conflict", lambda method, path: True, applied=True)
+
+    def test_failures_set_one_after_another_each_fail_their_request(
+            self, in_memory_page):
+        page = in_memory_page()
+        page.fail_when("dropped", nth_append(1), applied=True)
+        page.fail_when("conflict", lambda method, path: method == "GET")
+        with pytest.raises(notion_api.OutcomeUnknown):
+            notion_api.append(page.page_id, [para(text("a"))])
+        with pytest.raises(notion_api.Refused):
+            notion_api.children(page.page_id)
+        assert texts(notion_api.children(page.page_id)) == ["a"]
+
+    @pytest.mark.parametrize("applied, after", [(False, ["a"]),
+                                                (True, ["a", "b"])])
+    def test_the_nth_append_fails_after_the_ones_before_it_land(
+            self, in_memory_page, applied, after):
+        page = in_memory_page()
+        page.fail_when("dropped", nth_append(2), applied=applied)
+        notion_api.append(page.page_id, [para(text("a"))])
+        with pytest.raises(notion_api.OutcomeUnknown):
+            notion_api.append(page.page_id, [para(text("b"))])
+        assert texts(notion_api.children(page.page_id)) == after
