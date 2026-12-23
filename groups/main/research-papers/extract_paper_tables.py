@@ -42,6 +42,7 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import notion_api  # noqa: E402
 import reference_section  # noqa: E402
 import extract_paper_figures as ef   # fetch_html, _clean, _block_text, _image_block
 
@@ -700,12 +701,9 @@ def _has_body_to_anchor(blocks) -> bool:
 
 def inject_tables(page_id: str, arxiv_id: str, apply: bool = False,
                   force: bool = False, keep_text: bool = False) -> dict:
-    import time
-    import verify_sections as vs
-    from translate_fulltext import notion
     from notion_upload import upload_image
 
-    blocks = vs.fetch_blocks(page_id)
+    blocks = notion_api.children(page_id)
     rep = {"page": page_id, "found": 0, "placed": 0, "archived": 0,
            "skipped_existing": False}
     if not _has_body_to_anchor(blocks):
@@ -791,19 +789,13 @@ def inject_tables(page_id: str, arxiv_id: str, apply: bool = False,
                 children.append(ef._image_block(fid, cap))
                 if im["id"] in by_id:
                     these.append(by_id[im["id"]])
-                time.sleep(0.2)
         if not children:
             continue
-        body = {"children": children}
         end_of_body = reference_section.body_end_anchor(blocks)
-        if key != "__end__":
-            body["after"] = key
-        elif end_of_body:
-            body["after"] = end_of_body
-        notion("PATCH", f"/blocks/{page_id}/children", body)
+        notion_api.append(page_id, children,
+                          after=key if key != "__end__" else end_of_body)
         rep["placed"] += len(children)
         placed.extend(these)
-        time.sleep(0.34)
 
     # --force REPLACES: archive the copies the new images stand in for, once the
     # new ones are in. It used to add beside them, so a forced run left two of
@@ -811,11 +803,10 @@ def inject_tables(page_id: str, arxiv_id: str, apply: bool = False,
     if force:
         for bid in replaced_by(blocks, forced_keys(placed, all_tables)):
             try:
-                notion("PATCH", f"/blocks/{bid}", {"archived": True})
+                notion_api.archive_block(bid)
                 rep["replaced"] = rep.get("replaced", 0) + 1
-            except Exception as e:
+            except notion_api.NotionError as e:
                 rep.setdefault("archive_failed", []).append(f"{bid[-8:]}: {e}"[:120])
-            time.sleep(0.34)
 
     # safe removal: archive only pure-table blocks (never mixed/prose)
     if not keep_text:
@@ -832,11 +823,10 @@ def inject_tables(page_id: str, arxiv_id: str, apply: bool = False,
             seen.add(b["id"])
             if b["type"] in ef.TEXT_TYPES and _is_pure_table(ef._block_text(b)):
                 try:
-                    notion("PATCH", f"/blocks/{b['id']}", {"archived": True})
+                    notion_api.archive_block(b["id"])
                     rep["archived"] += 1
-                except Exception as e:
+                except notion_api.NotionError as e:
                     rep.setdefault("archive_failed", []).append(f"{b['id'][-8:]}: {e}"[:120])
-                time.sleep(0.34)
     return rep
 
 
@@ -1062,15 +1052,11 @@ def relocate_tables(page_id: str, arxiv_id: str = None, apply: bool = False) -> 
     uploads it privately, inserts it after the anchor, and archives the old block
     only once that insert succeeded, so a failure leaves the old one where it was.
     """
-    import time
     import collect_papers
-    import verify_sections as vs
     from heal_paper_pages import _skipped_pages
-    from translate_fulltext import notion
 
     rep = {"page": page_id, "moved": 0, "recaptioned": 0}
-    why = relocation_refusal(page_id, notion("GET", f"/pages/{page_id}"),
-                             _skipped_pages())
+    why = relocation_refusal(page_id, notion_api.page(page_id), _skipped_pages())
     arxiv_id = arxiv_id or (None if why else ef.arxiv_id_from_page(page_id))
     if not why and not arxiv_id:
         why = "no arxiv id in the page's Paper URL"
@@ -1083,7 +1069,7 @@ def relocate_tables(page_id: str, arxiv_id: str = None, apply: bool = False) -> 
     if why:
         rep["refused"] = why
         return rep
-    plan = plan_relocation(vs.fetch_blocks(page_id), parse_tables(html_text), me,
+    plan = plan_relocation(notion_api.children(page_id), parse_tables(html_text), me,
                            sections=ef.source_sections(html_text))
     if "refused" in plan:
         rep["refused"] = plan["refused"]
@@ -1106,33 +1092,27 @@ def relocate_tables(page_id: str, arxiv_id: str = None, apply: bool = False) -> 
                 continue
             children.append(ef._image_block(fid, it["caption"]))
             olds.append(it["old"])
-            time.sleep(0.2)
         if not children:
             continue
         try:
-            notion("PATCH", f"/blocks/{page_id}/children",
-                   {"children": children, "after": move["after"]})
-        except Exception as e:
+            notion_api.append(page_id, children, after=move["after"])
+        except notion_api.NotionError as e:
             fail.append(f"insert after {move['after']}: {e}"[:200])
             continue
-        time.sleep(0.34)
         for old in olds:
             try:
-                notion("PATCH", f"/blocks/{old}", {"archived": True})
+                notion_api.archive_block(old)
                 archived.append(old)
                 rep["moved"] += 1
-            except Exception as e:
+            except notion_api.NotionError as e:
                 fail.append(f"archive {old}: {e}"[:200])
-            time.sleep(0.34)
     for fix in plan["recaption"]:
         try:
-            notion("PATCH", f"/blocks/{fix['block']}",
-                   {"image": {"caption": [{"type": "text",
-                                           "text": {"content": fix["caption"][:2000]}}]}})
+            notion_api.update_block(fix["block"], {"image": {"caption": [
+                {"type": "text", "text": {"content": fix["caption"][:2000]}}]}})
             rep["recaptioned"] += 1
-        except Exception as e:
+        except notion_api.NotionError as e:
             fail.append(f"recaption {fix['block']}: {e}"[:200])
-        time.sleep(0.34)
     return rep
 
 

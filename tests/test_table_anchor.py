@@ -17,6 +17,9 @@ import pytest
 
 import extract_paper_figures as ef
 import extract_paper_tables as et
+import notion_api
+import notion_upload
+from in_memory_page import layout, uploaded_as
 
 ME = "integration-user"
 PERSON = "a-person"
@@ -38,6 +41,14 @@ def img(bid, caption, made=ME, edited=ME):
             "image": {"type": "file",
                       "file": {"url": f"https://files.example/{bid}.png?sig=1"},
                       "caption": [{"plain_text": caption}] if caption else []}}
+
+
+def pictures(page):
+    """(the block before it, the file uploaded, its caption) of each image on
+    `page`."""
+    blocks = notion_api.children(page.page_id)
+    return [(blocks[i - 1]["id"], uploaded_as(b), et._image_caption(b))
+            for i, b in enumerate(blocks) if b["type"] == "image"]
 
 
 def table(fid, caption, legacy=None):
@@ -602,31 +613,34 @@ class TestAForcedRunReplacesWhatTheOldParserWrote:
     matching only the new one left two copies of the table — and no tool could
     clear them: one is bare, one captioned, so no caption repeats."""
 
-    def run_forced(self, monkeypatch, blocks, html):
-        import notion_upload
-        import translate_fulltext
-        import verify_sections as vs
+    BLOCKS = ([para(f"p{i}", "본문 문장입니다. " * 20) for i in range(8)]
+              + [para("m4", "Table 5의 예시를 보라."), img("i5", "Table 5")])
 
-        calls = []
-        monkeypatch.setattr(vs, "fetch_blocks", lambda _p: blocks)
+    def run_forced(self, in_memory_page, monkeypatch, html):
+        """The in-memory page holding `BLOCKS`, its blocks as read before any
+        run, and a function that runs a forced table injection on it."""
+        page = in_memory_page(self.BLOCKS)
         monkeypatch.setattr(ef, "fetch_html", lambda _a: (html, "stub"))
         monkeypatch.setattr(et, "render_tables", lambda _a, tables, _o, _s: [
             {"id": t["id"], "num": t["num"], "caption": t["caption"], "path": "x.png"}
             for t in tables])
-        monkeypatch.setattr(notion_upload, "upload_image", lambda _p: "upload-id")
-        monkeypatch.setattr(translate_fulltext, "notion",
-                            lambda method, path, body=None: calls.append(
-                                (method, path, body)) or {})
-        monkeypatch.setattr("time.sleep", lambda _s: None)
-        et.inject_tables("page", "arxiv-id", apply=True, force=True,
-                         keep_text=True)
-        return [path.rsplit("/", 1)[1] for method, path, body in calls
-                if body == {"archived": True}]
+        before = notion_api.children(page.page_id)
+        return page, before, lambda: et.inject_tables(
+            page.page_id, "arxiv-id", apply=True, force=True, keep_text=True)
 
-    def test_the_bare_copy_is_replaced(self, monkeypatch):
-        body = [para(f"p{i}", "본문 문장입니다. " * 20) for i in range(8)]
-        blocks = body + [para("p4", "Table 5의 예시를 보라."), img("i5", "Table 5")]
-        assert self.run_forced(monkeypatch, blocks, LONG_TABLE) == ["i5"]
+    def test_the_bare_copy_is_replaced(self, in_memory_page, monkeypatch):
+        page, before, run = self.run_forced(in_memory_page, monkeypatch, LONG_TABLE)
+        run()
+        assert layout(page) == [b["id"] for b in before[:9]] + [
+            "Table 5: Prompt examples."]
+
+    def test_a_lost_append_raises_and_keeps_the_copy_it_replaced(
+            self, in_memory_page, monkeypatch):
+        page, before, run = self.run_forced(in_memory_page, monkeypatch, LONG_TABLE)
+        page.fail_next_append("dropped")
+        with pytest.raises(notion_api.OutcomeUnknown):
+            run()
+        assert notion_api.children(page.page_id) == before
 
     def test_never_a_caption_another_table_now_has(self):
         # T5 has no caption of its own, so the old parser read T6's. Archiving on
@@ -831,6 +845,49 @@ class TestPlanningARelocation:
         assert second["moves"] == [] and second["recaption"] == []
 
 
+
+class TestAnAppliedRelocation:
+    """`--relocate --apply` puts a table image after its mention and archives
+    the old one once the new one is in."""
+
+    HTML = "".join(table_html(t["id"], t["caption"]) for t in SOURCE[:3])
+
+    def relocate(self, in_memory_page, monkeypatch):
+        import collect_papers
+        import heal_paper_pages
+
+        blocks = page(
+            img("i1", "Table 1: Settings."), heading("h2", "2 Method (방법)"),
+            img("i2", "Table 2: Main results."), para("p2", "방법 설명."),
+            heading("h3", "3 Experiments (실험)"),
+            para("p3", "결과는 Table 2와 Table 3에 있다."), img("i3", "Table 3: Ablation."))
+        monkeypatch.setattr(heal_paper_pages, "_skipped_pages", set)
+        monkeypatch.setattr(collect_papers, "_me_id", lambda: ME)
+        monkeypatch.setattr(ef, "fetch_html", lambda _a: (self.HTML, "stub"))
+        monkeypatch.setattr(ef, "upload_image_from_url",
+                            lambda url: notion_upload.upload_image(url.split("?")[0]))
+        return in_memory_page(blocks)
+
+    def test_the_image_moves_to_its_mention(self, in_memory_page, monkeypatch):
+        page = self.relocate(in_memory_page, monkeypatch)
+        rep = et.relocate_tables(page.page_id, "arxiv-id", apply=True)
+        assert layout(page) == [
+            "h1", "p1", "Table 1: Settings.", "h2", "p2", "h3", "p3",
+            "Table 2: Main results.", "Table 3: Ablation.", "h6", "p6"]
+        assert (rep["moved"], rep["archived"], rep["failed"]) == (1, ["i2"], [])
+
+    def test_a_lost_insert_is_reported_and_the_old_image_stays(
+            self, in_memory_page, monkeypatch):
+        page = self.relocate(in_memory_page, monkeypatch)
+        before = layout(page)
+        page.fail_next_append("dropped")
+        rep = et.relocate_tables(page.page_id, "arxiv-id", apply=True)
+        assert layout(page) == before
+        assert (rep["moved"], rep["archived"]) == (0, [])
+        [failure] = rep["failed"]
+        assert failure.startswith("insert after p3: ") and "outcome unknown" in failure
+
+
 class TestWhichTableAnImageShows:
     """The caption is the image's only identity. A number alone names a different
     table as soon as the numbering differs from the page's: the source was
@@ -980,41 +1037,21 @@ class TestANewPageWithARestartedCounter:
     never placed, since its number read as placed."""
 
     def run_cycle(self, monkeypatch, page, html):
-        import notion_upload
-        import translate_fulltext
-        import verify_sections as vs
-
-        def notion(method, path, body=None):
-            if path.endswith("/children"):
-                new = [{"id": f"img-{len(page)}", "type": "image",
-                        "picture": c["image"]["file_upload"]["id"],
-                        "image": {"caption": [{"plain_text": x["text"]["content"]}
-                                             for x in c["image"]["caption"]]}}
-                       for c in body["children"]]
-                at = next(i for i, b in enumerate(page) if b["id"] == body["after"])
-                page[at + 1:at + 1] = new
-            return {}
-
-        monkeypatch.setattr(vs, "fetch_blocks", lambda _p: [dict(b) for b in page])
         monkeypatch.setattr(ef, "fetch_html", lambda _a: (html, "stub"))
         monkeypatch.setattr(et, "render_tables", lambda _a, tables, _o, _s: [
             {"id": t["id"], "num": t["num"], "caption": t["caption"],
              "path": "picture-of-" + t["id"]} for t in tables])
-        monkeypatch.setattr(notion_upload, "upload_image", lambda path: path)
-        monkeypatch.setattr(translate_fulltext, "notion", notion)
-        monkeypatch.setattr("time.sleep", lambda _s: None)
-        return et.inject_tables("page", "arxiv-id", apply=True, keep_text=True)
+        return et.inject_tables(page.page_id, "arxiv-id", apply=True, keep_text=True)
 
-    def test_each_table_gets_its_own_picture_caption_and_place(self, monkeypatch):
-        page = [heading("h3", "3 Results (결과)"),
-                para("p3", "주요 결과는 Table 5에 있다. " + "본문 " * 600),
-                heading("ha", "Appendix A Prompts (부록 A)"),
-                para("pa", "평가 prompt는 Table A.5에 있다.")]
+    def test_each_table_gets_its_own_picture_caption_and_place(self, in_memory_page,
+                                                               monkeypatch):
+        page = in_memory_page([heading("h3", "3 Results (결과)"),
+                               para("p3", "주요 결과는 Table 5에 있다. " + "본문 " * 600),
+                               heading("ha", "Appendix A Prompts (부록 A)"),
+                               para("pa", "평가 prompt는 Table A.5에 있다.")])
         html = appendix_html(True)
         self.run_cycle(monkeypatch, page, html)
-        images = [(page[i - 1]["id"], b["picture"], b["image"]["caption"][0]["plain_text"])
-                  for i, b in enumerate(page) if b["type"] == "image"]
-        assert images == [
+        assert pictures(page) == [
             ("p3", "picture-of-S3.T5", "Table 5: Main results."),
             ("pa", "picture-of-A1.T5", "Table A.5: Prompt used for evaluation.")]
         assert self.run_cycle(monkeypatch, page, html)["skipped_existing"]
@@ -1113,15 +1150,13 @@ class TestEachTableOfAContainerIsItsOwn:
         assert [(t["id"], t.get("several_tables"), t.get("container")) for t in tables] \
             == [("A9.T2", True, None)]
 
-    def test_a_new_page_gets_each_one(self, monkeypatch):
-        page = [heading("h5", "5 Setup (설정)"),
-                para("p1", "모델 크기는 Table 7에 있다. " + "본문 " * 300),
-                para("p2", "고정 설정은 Table 8에 있다. " + "본문 " * 300)]
+    def test_a_new_page_gets_each_one(self, in_memory_page, monkeypatch):
+        page = in_memory_page([heading("h5", "5 Setup (설정)"),
+                               para("p1", "모델 크기는 Table 7에 있다. " + "본문 " * 300),
+                               para("p2", "고정 설정은 Table 8에 있다. " + "본문 " * 300)])
         run = TestANewPageWithARestartedCounter().run_cycle
         run(monkeypatch, page, self.PANELS)
-        images = [(page[i - 1]["id"], b["picture"], b["image"]["caption"][0]["plain_text"])
-                  for i, b in enumerate(page) if b["type"] == "image"]
-        assert images == [
+        assert pictures(page) == [
             ("p1", "picture-of-S5.T8.fig1", "Table 7: Model sizes."),
             ("p2", "picture-of-S5.T8.fig2", "Table 8: Fixed settings.")]
         assert run(monkeypatch, page, self.PANELS)["skipped_existing"]

@@ -26,6 +26,7 @@ Figures are uploaded PRIVATELY into Notion via notion_upload (never a public hos
   extract_paper_figures.py --page <id> --arxiv <id> [--dry-run] [--force]
 """
 import argparse
+import contextlib
 import html as _html
 import os
 import re
@@ -36,6 +37,7 @@ from urllib.parse import urljoin
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import latexml_math  # noqa: E402
+import notion_api  # noqa: E402
 import reference_section  # noqa: E402
 
 _UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36"
@@ -1044,12 +1046,10 @@ def _has_body_to_anchor(blocks) -> bool:
 
 def inject_figures(page_id: str, arxiv_id: str, apply: bool = False,
                    force: bool = False) -> dict:
-    import time
-    import verify_sections as vs
-    from translate_fulltext import notion
     from notion_upload import upload_image
 
-    blocks = vs.fetch_blocks(page_id)
+    blocks = notion_api.children(page_id)
+    held = {b["id"] for b in blocks}
     # Count only NON-table images: table images (caption "Table N", injected by
     # extract_paper_tables) must not make the figure healer think figures exist.
     def _is_fig_img(b):
@@ -1131,6 +1131,7 @@ def inject_figures(page_id: str, arxiv_id: str, apply: bool = False,
         # the skip, so forcing a page that already had figures left it with BOTH copies
         # — the doubling bug extract_pdf_media already fixed. Old images go only after
         # the source parsed successfully, so a failed fetch can't strip a good page.
+        replaceable = []
         if force and page_imgs and figs:
             # Replace only images this pipeline is responsible for. Ours always carry a
             # "Figure N" caption; an agent-injected one carries none but sits NESTED
@@ -1142,11 +1143,8 @@ def inject_figures(page_id: str, arxiv_id: str, apply: bool = False,
                            if _has_our_caption(b) or b["id"] not in top_ids]
             rep["replaced"] = len(replaceable)
             rep["kept_manual"] = len(page_imgs) - len(replaceable)
-            if apply:
-                for b in replaceable:
-                    notion("PATCH", f"/blocks/{b['id']}", {"archived": True})
-                    time.sleep(0.2)
-                blocks = vs.fetch_blocks(page_id)
+            gone = {b["id"] for b in replaceable}
+            blocks = [b for b in blocks if b["id"] not in gone]
 
         # Resolve anchors first, then fill the gaps IN NUMERIC ORDER. A figure the body
         # never cites (or whose citation the translation dropped) used to fall straight
@@ -1172,31 +1170,29 @@ def inject_figures(page_id: str, arxiv_id: str, apply: bool = False,
         if not apply:
             rep["pdf_plan"] = [f["num"] for key in order for f in groups[key]
                                if "path" in f]
-        for key in order:
-            children, sent = [], []
-            for f in groups[key]:
-                if apply:
-                    fid = (upload_image(f["path"]) if "path" in f
-                           else upload_image_from_url(f["img_url"]))
-                    if not fid:
-                        if "path" in f:
-                            unplaced[f["num"]] = "upload failed"
-                        continue
-                    children.append(_image_block(fid, f["caption"]))
-                    time.sleep(0.2)
-                sent.append(f)
-            if apply and children:
-                body = {"children": children}
-                end_of_body = reference_section.body_end_anchor(blocks)
-                if key != "__end__":
-                    body["after"] = key
-                elif end_of_body:
-                    body["after"] = end_of_body
-                notion("PATCH", f"/blocks/{page_id}/children", body)
-                time.sleep(0.34)
-            from_pdf = sum("path" in f for f in sent)
-            rep["placed"] += len(sent) - from_pdf
-            rep["pdf_fallback"] += from_pdf
+        with (pm.undone_on_failure(page_id, held) if apply
+              else contextlib.nullcontext()):
+            for key in order:
+                children, sent = [], []
+                for f in groups[key]:
+                    if apply:
+                        fid = (upload_image(f["path"]) if "path" in f
+                               else upload_image_from_url(f["img_url"]))
+                        if not fid:
+                            if "path" in f:
+                                unplaced[f["num"]] = "upload failed"
+                            continue
+                        children.append(_image_block(fid, f["caption"]))
+                    sent.append(f)
+                if apply and children:
+                    end_of_body = reference_section.body_end_anchor(blocks)
+                    notion_api.append(page_id, children,
+                                      after=key if key != "__end__" else end_of_body)
+                from_pdf = sum("path" in f for f in sent)
+                rep["placed"] += len(sent) - from_pdf
+                rep["pdf_fallback"] += from_pdf
+        if apply:
+            pm.archive_replaced(replaceable)
         if unplaced:
             rep["unplaced"] = [{"label": label, "reason": unplaced[label]}
                                for label in sorted(unplaced, key=_series_key)]
@@ -1218,8 +1214,7 @@ _TITLE_MATCH_MIN = 0.9
 
 def arxiv_id_from_page(page_id: str):
     """Return the arxiv id from the page's 'Paper URL' property, or None."""
-    from translate_fulltext import notion
-    pg = notion("GET", f"/pages/{page_id}")
+    pg = notion_api.page(page_id)
     for prop in (pg.get("properties") or {}).values():
         if prop.get("type") == "url" and prop.get("url"):
             m = _ARXIV_RE.search(prop["url"])
@@ -1255,9 +1250,8 @@ def ensure_arxiv_id(page_id: str, apply: bool = False):
     if aid:
         return aid
     import resolve_arxiv
-    from translate_fulltext import notion
 
-    pg = notion("GET", f"/pages/{page_id}")
+    pg = notion_api.page(page_id)
     # Only an EMPTY Paper URL is filled in. A page carrying a publisher URL is a
     # journal paper; resolving its title would overwrite that URL with the
     # preprint's and illustrate the page from a different version of itself.
@@ -1278,8 +1272,7 @@ def ensure_arxiv_id(page_id: str, apply: bool = False):
     url_prop = next((name for name, p in (pg.get("properties") or {}).items()
                      if p.get("type") == "url"), None)
     if apply and url_prop:
-        notion("PATCH", f"/pages/{page_id}",
-               {"properties": {url_prop: {"url": hit["url"]}}})
+        notion_api.update_page(page_id, {url_prop: {"url": hit["url"]}})
     return hit["arxiv_id"]
 
 
@@ -1297,10 +1290,6 @@ def recaption_page(page_id: str, arxiv_id: str = None, apply: bool = False) -> d
     `latexml_math` (`_legacy_clean`), since a panel caption placed then carries
     each formula followed by its TeX.
     """
-    import time
-    import verify_sections as vs
-    from translate_fulltext import notion
-
     rep = {"page": page_id, "recaptioned": 0, "unmatched": []}
     arxiv_id = arxiv_id or arxiv_id_from_page(page_id)
     if not arxiv_id:
@@ -1313,7 +1302,7 @@ def recaption_page(page_id: str, arxiv_id: str = None, apply: bool = False) -> d
     owns = {fid: _own(body) for fid, body in _iter_figures(html_text)}
     bodies = {fid: own for fid, (own, _) in owns.items()}
     good = {fid: caption[:1900] for fid, (_, caption) in owns.items()}
-    for b in vs.fetch_blocks(page_id):
+    for b in notion_api.children(page_id):
         if b["type"] != "image":
             continue
         cap = "".join(c.get("plain_text", "") for c in
@@ -1329,10 +1318,8 @@ def recaption_page(page_id: str, arxiv_id: str = None, apply: bool = False) -> d
             continue
         rep["recaptioned"] += 1
         if apply:
-            notion("PATCH", f"/blocks/{b['id']}",
-                   {"image": {"caption": [{"type": "text",
-                                           "text": {"content": good[owner][:1900]}}]}})
-            time.sleep(0.3)
+            notion_api.update_block(b["id"], {"image": {"caption": [
+                {"type": "text", "text": {"content": good[owner][:1900]}}]}})
     return rep
 
 def heal_figures(page_id: str, apply: bool = False) -> dict:
@@ -1356,10 +1343,9 @@ def heal_figures(page_id: str, apply: bool = False) -> dict:
     aid = ensure_arxiv_id(page_id, apply=apply)
     if not aid:
         return {"page": page_id, "arxiv": None, "placed": 0}
-    import verify_sections as vs
     from extract_pdf_media import _all_image_blocks
 
-    imgs = _all_image_blocks(vs.fetch_blocks(page_id))
+    imgs = _all_image_blocks(notion_api.children(page_id))
     caps = ["".join(c.get("plain_text", "") for c in
                     ((b.get("image") or {}).get("caption") or [])).strip().lower()
             for b in imgs]

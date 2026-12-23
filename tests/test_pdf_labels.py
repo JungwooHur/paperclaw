@@ -10,7 +10,9 @@ import pytest
 
 import extract_paper_figures as ef
 import extract_pdf_media as pm
-import verify_sections as vs
+import notion_api
+import notion_upload
+from in_memory_page import uploaded_as
 
 PAGE = (612, 792)
 BOX = (60, 60, 500, 250)
@@ -214,15 +216,16 @@ class TestOrderingMixedLabels:
             ("figure", 2), ("figure", 10), ("figure", "A1"), ("figure", "S2"),
             ("figure", "S10"), ("table", 1), ("table", "A.1")]
 
-    def test_a_dry_run_plans_each_float_in_that_order(self, monkeypatch, tmp_path):
-        blocks = [para("p", "본문 " * 600), para("m", "Figure S2와 그림 2를 보라.")]
-        monkeypatch.setattr(vs, "fetch_blocks", lambda _: blocks)
+    def test_a_dry_run_plans_each_float_in_that_order(self, in_memory_page, monkeypatch,
+                                                      tmp_path):
+        page = in_memory_page([para("p", "본문 " * 600),
+                               para("m", "Figure S2와 그림 2를 보라.")])
         monkeypatch.setattr(pm, "fetch_pdf", lambda *_: "paper.pdf")
         media = {key: {"path": "x.png", "page": 1, "caption": "c", "box": [0, 0, 1, 1],
                        "roman": "", "continued": []}
                  for key in (("figure", "S2"), ("table", "A.1"), ("figure", 2))}
         monkeypatch.setattr(pm, "render_media", lambda *a, **k: dict(media))
-        rep = pm.inject("p", "paper.pdf", apply=False, keep_text=True)
+        rep = pm.inject(page.page_id, "paper.pdf", apply=False, keep_text=True)
         assert [(p["kind"], p["label"]) for p in rep["planned"]] == [
             ("figure", 2), ("figure", "S2"), ("table", "A.1")]
 
@@ -290,13 +293,13 @@ class TestRomanTables:
         assert pm.placements([("table", 4)], self.BLOCKS,
                              {("table", 4): ""}) == {("table", 4): None}
 
-    def test_a_dry_run_plans_it_after_its_mention(self, monkeypatch):
-        monkeypatch.setattr(vs, "fetch_blocks", lambda _: self.BLOCKS)
+    def test_a_dry_run_plans_it_after_its_mention(self, in_memory_page, monkeypatch):
+        page = in_memory_page(self.BLOCKS)
         monkeypatch.setattr(pm, "fetch_pdf", lambda *_: "paper.pdf")
         media = {("table", 4): {"path": "x.png", "page": 1, "caption": "c",
                                 "box": [0, 0, 1, 1], "roman": "iv", "continued": []}}
         monkeypatch.setattr(pm, "render_media", lambda *a, **k: dict(media))
-        rep = pm.inject("p", "paper.pdf", apply=False, keep_text=True,
+        rep = pm.inject(page.page_id, "paper.pdf", apply=False, keep_text=True,
                         kinds=("table",))
         assert rep["planned"] == [{"kind": "table", "label": 4, "after": "en"}]
 
@@ -339,34 +342,33 @@ class TestAContinuedTableOnThePage:
         "roman": "", "continued": [{"page": 3, "box": [0, 0, 1, 1], "path": "t-2.png"},
                                    {"page": 4, "box": [0, 0, 1, 1], "path": "t-3.png"}]}}
 
-    def inject(self, monkeypatch, blocks, apply, upload=lambda path: "id-" + path,
+    def inject(self, in_memory_page, monkeypatch, blocks, apply, never_taken=(),
                force=False):
-        import notion_upload
-        import translate_fulltext
+        """The report of a run on a page holding `blocks`, and the page; the file
+        of each path in `never_taken` is never taken for its upload."""
+        page = in_memory_page(blocks)
 
-        sent = []
-        monkeypatch.setattr(vs, "fetch_blocks", lambda _: blocks)
+        def send_file(upload, path, content_type):
+            if path in never_taken:
+                return "pending"
+            page.finish_upload(upload["id"])
+            return "uploaded"
+        monkeypatch.setattr(notion_upload, "send_file", send_file)
         monkeypatch.setattr(pm, "fetch_pdf", lambda *_: "paper.pdf")
         monkeypatch.setattr(pm, "render_media", lambda *a, **k: dict(self.MEDIA))
-        monkeypatch.setattr(notion_upload, "upload_image", upload)
-        monkeypatch.setattr(translate_fulltext, "notion",
-                            lambda method, path, body=None: sent.append(
-                                (method, path, body)) or {})
-        monkeypatch.setattr("time.sleep", lambda _: None)
-        rep = pm.inject("p", "paper.pdf", apply=apply, force=force, keep_text=True,
-                        kinds=("table",))
-        return rep, sent
+        rep = pm.inject(page.page_id, "paper.pdf", apply=apply, force=force,
+                        keep_text=True, kinds=("table",))
+        return rep, page
 
-    def placed(self, monkeypatch):
+    def placed(self, in_memory_page, monkeypatch):
         """The image blocks an applied run writes, as a page read returns them."""
-        _, sent = self.inject(monkeypatch, self.BLOCKS, apply=True)
-        ((_, _, body),) = sent
-        return [image(f"i{n}", "".join(c["text"]["content"]
-                                       for c in child["image"].get("caption", [])))
-                for n, child in enumerate(body["children"])]
+        _, page = self.inject(in_memory_page, monkeypatch, self.BLOCKS, apply=True)
+        return [image(f"i{n}", pm._image_caption(b)) for n, b in enumerate(
+            b for b in notion_api.children(page.page_id) if b["type"] == "image")]
 
-    def test_a_dry_run_plans_each_page_after_its_mention(self, monkeypatch):
-        rep, _ = self.inject(monkeypatch, self.BLOCKS, apply=False)
+    def test_a_dry_run_plans_each_page_after_its_mention(self, in_memory_page,
+                                                         monkeypatch):
+        rep, _ = self.inject(in_memory_page, monkeypatch, self.BLOCKS, apply=False)
         assert rep["planned"] == [
             {"kind": "table", "label": 3, "after": "m"},
             {"kind": "table", "label": 3, "after": "m", "part": 1,
@@ -376,15 +378,14 @@ class TestAContinuedTableOnThePage:
         assert rep["found"] == 1 and rep["placed"] == 3
 
     def test_the_first_image_carries_the_caption_and_each_later_one_its_label(
-            self, monkeypatch):
-        rep, sent = self.inject(monkeypatch, self.BLOCKS, apply=True)
-        ((_, _, body),) = sent
-        images = [c["image"] for c in body["children"]]
-        assert [i["file_upload"]["id"] for i in images] == [
-            "id-t.png", "id-t-2.png", "id-t-3.png"]
-        assert [i["caption"][0]["text"]["content"] for i in images] == [
-            "Table 3: Errors.", "Table 3 (continued)", "Table 3 (continued)"]
-        assert body["after"] == "m" and rep["placed"] == 3
+            self, in_memory_page, monkeypatch):
+        rep, page = self.inject(in_memory_page, monkeypatch, self.BLOCKS, apply=True)
+        assert [b["id"] if b["type"] != "image" else
+                (uploaded_as(b), pm._image_caption(b))
+                for b in notion_api.children(page.page_id)] == [
+            "p", "m", ("t.png", "Table 3: Errors."),
+            ("t-2.png", "Table 3 (continued)"), ("t-3.png", "Table 3 (continued)")]
+        assert rep["placed"] == 3
 
     @pytest.mark.parametrize("kind, num, roman, caption", [
         ("table", 4, "iv", "Table IV (continued)"),
@@ -395,33 +396,50 @@ class TestAContinuedTableOnThePage:
         assert pm.continued_caption(kind, num, roman) == caption
         assert pm.continued_kind(caption) == (kind, num)
 
-    def test_a_float_with_an_image_that_fails_to_upload_is_reported(self, monkeypatch):
-        rep, sent = self.inject(monkeypatch, self.BLOCKS, apply=True,
-                                upload=lambda path: None if path == "t-2.png" else "id")
-        assert sent == [] and rep["placed"] == 0
+    def test_a_float_with_an_image_that_fails_to_upload_is_reported(
+            self, in_memory_page, monkeypatch):
+        rep, page = self.inject(in_memory_page, monkeypatch, self.BLOCKS, apply=True,
+                                never_taken={"t-2.png"})
+        assert [b["id"] for b in notion_api.children(page.page_id)] == ["p", "m"]
+        assert rep["placed"] == 0
         assert rep["not_uploaded"] == [{"kind": "table", "label": 3}]
 
-    def test_its_images_are_no_figures_to_the_figure_injector(self, monkeypatch):
-        blocks = self.BLOCKS + self.placed(monkeypatch)
-        monkeypatch.setattr(vs, "fetch_blocks", lambda _: blocks)
+    def test_its_images_are_no_figures_to_the_figure_injector(self, in_memory_page,
+                                                               monkeypatch):
+        page = in_memory_page(self.BLOCKS + self.placed(in_memory_page, monkeypatch))
         monkeypatch.setattr(ef, "fetch_html", lambda _: (None, None))
-        rep = ef.inject_figures("p", "<arxiv-id>")
+        rep = ef.inject_figures(page.page_id, "<arxiv-id>")
         assert rep["existing_images"] == 0 and not rep["skipped_existing"]
 
-    def test_its_images_count_as_that_table(self, monkeypatch):
-        blocks = self.BLOCKS + self.placed(monkeypatch)
-        rep, _ = self.inject(monkeypatch, blocks, apply=False)
+    def test_its_images_count_as_that_table(self, in_memory_page, monkeypatch):
+        blocks = self.BLOCKS + self.placed(in_memory_page, monkeypatch)
+        rep, _ = self.inject(in_memory_page, monkeypatch, blocks, apply=False)
         assert rep["existing"] == {"table": 3, "ed_table": 0}
         assert rep["kinds"] == ["ed_table"]
 
     def test_force_tables_only_replaces_its_images_and_keeps_one_placed_by_hand(
-            self, monkeypatch):
-        blocks = (self.BLOCKS[:1] + [image("hand", "")] + self.placed(monkeypatch)
+            self, in_memory_page, monkeypatch):
+        blocks = (self.BLOCKS[:1] + [image("hand", "")]
+                  + self.placed(in_memory_page, monkeypatch)
                   + [image("hand2", ""), self.BLOCKS[1]])
-        rep, sent = self.inject(monkeypatch, blocks, apply=True, force=True)
-        archived = [path for method, path, body in sent if body == {"archived": True}]
-        assert archived == ["/blocks/i0", "/blocks/i1", "/blocks/i2"]
+        rep, page = self.inject(in_memory_page, monkeypatch, blocks, apply=True,
+                                force=True)
+        left = {b["id"] for b in notion_api.children(page.page_id)}
+        assert [b["id"] for b in blocks if b["id"] not in left] == ["i0", "i1", "i2"]
         assert rep["replaced"] == 3 and rep["existing"]["figure"] == 2
+
+    def test_the_table_text_its_images_replace_is_archived(self, in_memory_page,
+                                                           monkeypatch):
+        flat = {"id": "flat", "type": "code", "code": {"language": "markdown",
+                "rich_text": [{"plain_text": "| a | b |\n|---|---|\n| 1 | 2 |"}]}}
+        page = in_memory_page(self.BLOCKS + [flat])
+        monkeypatch.setattr(pm, "fetch_pdf", lambda *_: "paper.pdf")
+        monkeypatch.setattr(pm, "render_media", lambda *a, **k: dict(self.MEDIA))
+        monkeypatch.setattr(pm, "_media_text", lambda *_: "")
+        rep = pm.inject(page.page_id, "paper.pdf", apply=True, kinds=("table",))
+        assert [b["id"] for b in notion_api.children(page.page_id)
+                if b["type"] != "image"] == ["p", "m"]
+        assert (rep["placed"], rep["text_archived"]) == (3, 1)
 
 
 class TestWhatRenderMediaReports:
@@ -441,9 +459,8 @@ class TestWhatRenderMediaReports:
         else:
             raise AssertionError("no error")
 
-    def test_inject_reports_what_it_did_not_render(self, monkeypatch):
-        blocks = [para("p", "본문 " * 600)]
-        monkeypatch.setattr(vs, "fetch_blocks", lambda _: blocks)
+    def test_inject_reports_what_it_did_not_render(self, in_memory_page, monkeypatch):
+        page = in_memory_page([para("p", "본문 " * 600)])
         monkeypatch.setattr(pm, "fetch_pdf", lambda *_: "paper.pdf")
         lost = {"kind": "table", "label": 3, "page": 2, "problem": pm.NO_TABLE_BESIDE}
 
@@ -451,7 +468,7 @@ class TestWhatRenderMediaReports:
             unrendered.append(lost)
             return {}
         monkeypatch.setattr(pm, "render_media", render_media)
-        rep = pm.inject("p", "paper.pdf", apply=False, keep_text=True)
+        rep = pm.inject(page.page_id, "paper.pdf", apply=False, keep_text=True)
         assert rep["unrendered"] == [lost] and rep["found"] == 0
 
 

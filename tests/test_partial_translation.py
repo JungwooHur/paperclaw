@@ -403,11 +403,11 @@ class TestAClearedPageGetsItsListBack:
 
 class TestPdfFiguresWaitForTheText:
 
-    def test_a_page_with_no_body_gets_no_pdf_figures(self, monkeypatch):
+    def test_a_page_with_no_body_gets_no_pdf_figures(self, in_memory_page, monkeypatch):
         # They would all land above the first heading of a page being processed.
-        monkeypatch.setattr(vs, "fetch_blocks", lambda _: [])
+        page = in_memory_page()
 
         def no_pdf(*_):
             raise AssertionError("fetched the PDF for a page with no body")
         monkeypatch.setattr(epm, "fetch_pdf", no_pdf)
-        assert epm.inject("p", "paper.pdf", apply=True)["deferred"]
+        assert epm.inject(page.page_id, "paper.pdf", apply=True)["deferred"]

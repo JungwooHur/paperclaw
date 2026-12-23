@@ -27,9 +27,8 @@ import os
 import re
 import struct
 import sys
+import tempfile
 import traceback
-import urllib.request
-import uuid
 import zlib
 
 SCRIPTS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -395,17 +394,12 @@ def _png() -> bytes:
 
 
 def _send_png(upload: dict) -> None:
-    """Sends `_png()` to a started upload as Notion's multipart form."""
-    boundary = uuid.uuid4().hex
-    data = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; "
-            f"filename=\"probe.png\"\r\nContent-Type: image/png\r\n\r\n"
-            ).encode() + _png() + f"\r\n--{boundary}--\r\n".encode()
-    req = urllib.request.Request(
-        upload["upload_url"], data=data, method="POST",
-        headers=notion_api.headers(
-            f"multipart/form-data; boundary={boundary}"))
-    with urllib.request.urlopen(req, timeout=notion_api.SEND_TIMEOUT) as resp:
-        status = json.load(resp)["status"]
+    """Sends `_png()` to a started upload by `notion_upload.send_file`."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "probe.png")
+        with open(path, "wb") as fh:
+            fh.write(_png())
+        status = notion_upload.send_file(upload, path, "image/png")
     if status != "uploaded":
         raise RuntimeError(f"the probe image's upload ended {status!r}")
 

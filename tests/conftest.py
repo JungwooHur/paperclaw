@@ -23,10 +23,13 @@ if SCRIPTS not in sys.path:
 def in_memory_page(monkeypatch, tmp_path):
     """A factory that installs an `InMemoryPage` holding the blocks and
     properties it is given as Notion for `notion_api`, with every wait of the
-    client skipped, a stand-in token in `notion_api.TOKEN_VAR` and
-    `link_references.CUT_LISTS_DIR` under the test's `tmp_path`."""
+    client and the upload helper skipped, a stand-in token in
+    `notion_api.TOKEN_VAR`, `notion_upload.send_file` taking each file for its
+    upload unread, and `link_references.CUT_LISTS_DIR` under the test's
+    `tmp_path`."""
     import link_references
     import notion_api
+    import notion_upload
     from in_memory_page import InMemoryPage
 
     monkeypatch.setattr(notion_api, "time", types.SimpleNamespace(
@@ -37,7 +40,14 @@ def in_memory_page(monkeypatch, tmp_path):
 
     def install(blocks=(), properties=None):
         page = InMemoryPage(blocks, properties)
+
+        def send_file(upload, path, content_type):
+            page.finish_upload(upload["id"])
+            return "uploaded"
         monkeypatch.setattr(notion_api, "transport", page)
+        monkeypatch.setattr(notion_upload, "send_file", send_file)
+        monkeypatch.setattr(notion_upload, "time", types.SimpleNamespace(
+            sleep=lambda seconds: None))
         return page
 
     return install
