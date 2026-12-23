@@ -79,6 +79,7 @@ injecting, so a page built by the old broken path can be repaired in place
 without ending up with two of every figure.
 """
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -91,6 +92,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import extract_paper_figures as ef  # noqa: E402
 import extract_paper_tables as et  # noqa: E402
+import notion_api  # noqa: E402
 import reference_section  # noqa: E402
 
 _UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -2647,13 +2649,10 @@ def fetch_pdf(source: str) -> str:
 def inject(page_id: str, source: str, apply: bool = False, force: bool = False,
            kinds=("figure", "table"), keep_text: bool = False) -> dict:
     """Render from the PDF and insert each image after its first mention."""
-    import time
-
-    import verify_sections as vs
     from notion_upload import upload_image
-    from translate_fulltext import notion
 
-    blocks = vs.fetch_blocks(page_id)
+    blocks = notion_api.children(page_id)
+    held = {b["id"] for b in blocks}
 
     def _img_caption(b):
         return _image_caption(b).strip().lower()
@@ -2702,14 +2701,11 @@ def inject(page_id: str, source: str, apply: bool = False, force: bool = False,
     # whole-page-screenshot path already has an image per figure, so injecting
     # without clearing first doubles every figure and makes the page worse than
     # it was. Old images go only after the new ones rendered successfully.
-    stale = [b for b in page_images if _img_kind(b) in todo]
-    if force and stale:
+    stale = [b for b in page_images if _img_kind(b) in todo] if force else []
+    if stale:
         rep["replaced"] = len(stale)
-        if apply:
-            for b in stale:
-                notion("PATCH", f"/blocks/{b['id']}", {"archived": True})
-                time.sleep(0.2)
-            blocks = vs.fetch_blocks(page_id)
+        gone = {b["id"] for b in stale}
+        blocks = [b for b in blocks if b["id"] not in gone]
 
     resolved = placements(list(media), blocks,
                           {key: item["roman"] for key, item in media.items()})
@@ -2724,40 +2720,37 @@ def inject(page_id: str, source: str, apply: bool = False, force: bool = False,
 
     if not apply:
         rep["planned"] = []
-    for key in order:
-        children = []
-        for kind, num, item in groups[key]:
-            images = [item] + item["continued"]
-            captions = [item["caption"]] + [
-                continued_caption(kind, num, item["roman"])] * len(item["continued"])
-            if not apply:
-                for part, caption in enumerate(captions):
-                    children.append({"_kind": kind, "_num": num, "_after": key})
-                    rep["planned"].append({"kind": kind, "label": num, "after": key}
-                                          | ({"part": part, "caption": caption}
-                                             if part else {}))
+    with (undone_on_failure(page_id, held) if apply
+          else contextlib.nullcontext()):
+        for key in order:
+            children = []
+            for kind, num, item in groups[key]:
+                images = [item] + item["continued"]
+                captions = [item["caption"]] + [continued_caption(
+                    kind, num, item["roman"])] * len(item["continued"])
+                if not apply:
+                    for part, caption in enumerate(captions):
+                        children.append({"_kind": kind, "_num": num, "_after": key})
+                        rep["planned"].append(
+                            {"kind": kind, "label": num, "after": key}
+                            | ({"part": part, "caption": caption} if part else {}))
+                    continue
+                fids = [upload_image(image["path"]) for image in images]
+                if not all(fids):
+                    rep.setdefault("not_uploaded", []).append(
+                        {"kind": kind, "label": num})
+                    continue
+                children += [ef._image_block(fid, caption)
+                             for fid, caption in zip(fids, captions)]
+            if not children:
                 continue
-            fids = []
-            for image in images:
-                fids.append(upload_image(image["path"]))
-                time.sleep(0.2)
-            if not all(fids):
-                rep.setdefault("not_uploaded", []).append({"kind": kind, "label": num})
-                continue
-            children += [ef._image_block(fid, caption)
-                         for fid, caption in zip(fids, captions)]
-        if not children:
-            continue
-        rep["placed"] += len(children)
-        if apply:
-            body = {"children": children}
-            end_of_body = reference_section.body_end_anchor(blocks)
-            if key != "__end__":
-                body["after"] = key
-            elif end_of_body:
-                body["after"] = end_of_body
-            notion("PATCH", f"/blocks/{page_id}/children", body)
-            time.sleep(0.34)
+            rep["placed"] += len(children)
+            if apply:
+                end_of_body = reference_section.body_end_anchor(blocks)
+                notion_api.append(page_id, children,
+                                  after=key if key != "__end__" else end_of_body)
+    if apply:
+        archive_replaced(stale)
 
     if not keep_text:
         if "table" in todo:
@@ -2768,6 +2761,74 @@ def inject(page_id: str, source: str, apply: bool = False, force: bool = False,
         rep["chart_text_archived"] = _archive_flattened_figure_text(
             page_id, blocks, _media_text(pdf, media), apply)
     return rep
+
+
+class OldImagesLeftError(Exception):
+    """A forced run that placed every new image and failed to archive some of
+    the old ones.
+
+    Its text says how many of how many old images are left; its `__cause__`
+    is the first failed archive.
+    """
+
+
+def archive_replaced(old_images: list) -> None:
+    """Archives each block of `old_images`, every one tried.
+
+    Raises:
+        OldImagesLeftError: An archive failed; raised once every block was
+            tried.
+    """
+    failed = []
+    for b in old_images:
+        try:
+            notion_api.archive_block(b["id"])
+        except notion_api.NotionError as err:
+            failed.append(err)
+    if failed:
+        raise OldImagesLeftError(
+            f"the new images are placed, but {len(failed)} of "
+            f"{len(old_images)} old images are left: archiving them failed: "
+            f"{type(failed[0]).__name__}: {failed[0]}") from failed[0]
+
+
+class PlacementNotUndoneError(Exception):
+    """A placement that failed, then failed to archive the images it placed.
+
+    Its text names both failures; its `__cause__` is the placement's.
+    """
+
+
+@contextlib.contextmanager
+def undone_on_failure(page_id: str, held: set):
+    """A placement of images on page `page_id` that leaves the page as it was
+    when it raises.
+
+    `held` is the ids of the page's top-level blocks before the placement. On
+    a raise, archives each top-level image of the page whose id is not in
+    `held`, then raises the failure.
+
+    Raises:
+        PlacementNotUndoneError: An archive of those images failed too.
+    """
+    try:
+        yield
+    except Exception as failure:
+        try:
+            for b in notion_api.children(page_id):
+                if b["type"] == "image" and b["id"] not in held:
+                    notion_api.archive_block(b["id"])
+        except Exception as undo:
+            raise PlacementNotUndoneError(
+                f"{type(failure).__name__}: {failure}; archiving the images "
+                f"this run placed failed too: {type(undo).__name__}: {undo}"
+            ) from failure
+        raise
+
+
+# Statuses of a refused listing of a nested block's children at which that
+# block counts as holding no images.
+UNLISTED = (400, 403, 404)
 
 
 def _all_image_blocks(top_blocks: list, max_depth: int = 2) -> list:
@@ -2788,24 +2849,16 @@ def _all_image_blocks(top_blocks: list, max_depth: int = 2) -> list:
     page still rendered the broken images the fix was supposed to remove.
 
     Depth is bounded (a figure may sit under a paragraph, or a column inside a
-    column_list) and child fetches are best-effort: a page we can't fully walk must
-    degrade to "found fewer images", never crash the healer.
+    column_list). A block whose children Notion refuses with a status in
+    `UNLISTED` counts as holding no images; how many did is one line on
+    stderr.
+
+    Raises:
+        notion_api.Refused: A block's children were refused with any other
+            status, or met a server error or a rate limit on every send.
+        notion_api.NoResponse: A block's children got no answer.
     """
-    from translate_fulltext import notion
-
-    out = []
-
-    def children_of(bid):
-        got, cur = [], None
-        while True:
-            path = f"/blocks/{bid}/children?page_size=100"
-            if cur:
-                path += f"&start_cursor={cur}"
-            d = notion("GET", path)
-            got += d.get("results", [])
-            if not d.get("has_more"):
-                return got
-            cur = d["next_cursor"]
+    out, unlisted = [], []
 
     def walk(blocks, depth):
         for b in blocks:
@@ -2813,10 +2866,16 @@ def _all_image_blocks(top_blocks: list, max_depth: int = 2) -> list:
                 out.append(b)
             if b.get("has_children") and depth < max_depth:
                 try:
-                    walk(children_of(b["id"]), depth + 1)
-                except Exception:
-                    continue
+                    walk(notion_api.children(b["id"]), depth + 1)
+                except notion_api.Refused as err:
+                    if err.status not in UNLISTED:
+                        raise
+                    unlisted.append(b["id"])
     walk(top_blocks, 0)
+    if unlisted:
+        print(f"WARN {len(unlisted)} nested block(s) Notion refused to list "
+              f"(status {', '.join(map(str, UNLISTED))}) counted as holding no "
+              f"images", file=sys.stderr)
     return out
 
 
@@ -2860,8 +2919,6 @@ def _archive_flattened_figure_text(page_id: str, blocks: list, media_text: str,
     tokens have to appear in the text inside that figure's own box in the PDF. A
     paragraph that isn't reproduced there is left alone, whatever it looks like.
     """
-    from translate_fulltext import notion
-
     def _text(b):
         return "".join(x.get("plain_text", "")
                        for x in (b.get(b["type"]) or {}).get("rich_text", []))
@@ -2893,10 +2950,8 @@ def _archive_flattened_figure_text(page_id: str, blocks: list, media_text: str,
         if hit / len(norm) >= 0.9:                    # reproduced inside a figure
             doomed.append(b["id"])
     if apply:
-        import time
         for bid in doomed:
-            notion("PATCH", f"/blocks/{bid}", {"archived": True})
-            time.sleep(0.2)
+            notion_api.archive_block(bid)
     return len(doomed)
 
 
@@ -2910,7 +2965,6 @@ def _archive_flattened_tables(page_id: str, blocks: list, apply: bool) -> int:
     """
     import verify_sections as vs
     from extract_paper_tables import _is_pure_table
-    from translate_fulltext import notion
 
     def _text(b):
         return "".join(x.get("plain_text", "")
@@ -2923,10 +2977,8 @@ def _archive_flattened_tables(page_id: str, blocks: list, apply: bool) -> int:
         elif b["type"] == "paragraph" and _is_pure_table(_text(b)):
             doomed.append(b["id"])
     if apply:
-        import time
         for bid in doomed:
-            notion("PATCH", f"/blocks/{bid}", {"archived": True})
-            time.sleep(0.2)
+            notion_api.archive_block(bid)
     return len(doomed)
 
 
@@ -3112,9 +3164,7 @@ def heal_pdf_media(page_id: str, apply: bool = False) -> dict:
 
     aid = ef.ensure_arxiv_id(page_id, apply=apply)
     if not aid:
-        from translate_fulltext import notion
-
-        page = notion("GET", f"/pages/{page_id}")
+        page = notion_api.page(page_id)
         paper_url = next((p.get("url") for p in (page.get("properties") or {}).values()
                           if p.get("type") == "url" and p.get("url")), "")
         source = pdf_source_for(ef._page_title(page), paper_url)

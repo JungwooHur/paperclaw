@@ -7,6 +7,7 @@ it goes to the PDF path with the figures the HTML has no image for. One the PDF
 path does not place is reported by label and placed nowhere: never as one panel.
 """
 import os
+import re
 
 import fitz
 import pytest
@@ -14,7 +15,9 @@ import pytest
 import extract_paper_figures as ef
 import extract_pdf_media as pm
 import heal_paper_pages as hp
-import verify_sections as vs
+import notion_api
+import notion_upload
+from in_memory_page import layout, uploaded_as
 
 SRC = "https://render.example/html/paper/"
 SVG = '<object type="image/svg+xml" data="d.svg" width="9" height="9"></object>'
@@ -307,19 +310,13 @@ class TestAFloatThatIsNoFigure:
         assert (labels("composite"), labels("no_image")) == ([], [])
 
 
-def no_writes(monkeypatch):
-    import notion_upload
-    import translate_fulltext
-
+def no_writes(monkeypatch, page):
+    """Fails the test at a write to `page`, an upload or an image download."""
     def refuse(*_a, **_k):
         raise AssertionError("wrote to Notion")
 
-    def read_only(method, path, body=None):
-        if method != "GET":
-            refuse()
-        return {"results": []}
-    monkeypatch.setattr(translate_fulltext, "notion", read_only)
-    monkeypatch.setattr(notion_upload, "upload_image", refuse)
+    page.fail_when("conflict", lambda method, path: method != "GET")
+    monkeypatch.setattr(notion_upload, "send_file", refuse)
     monkeypatch.setattr(ef, "upload_image_from_url", refuse)
 
 
@@ -351,9 +348,31 @@ def pdf_down(_source):
     raise OSError("PDF down")
 
 
-def source(monkeypatch, html, page=BODY):
-    monkeypatch.setattr(vs, "fetch_blocks", lambda _p: list(page))
+def on_page(in_memory_page, monkeypatch, blocks):
+    """The in-memory page holding `blocks`; an image the source links uploads
+    as the file its URL names."""
+    monkeypatch.setattr(ef, "upload_image_from_url", notion_upload.upload_image)
+    return in_memory_page(blocks)
+
+
+def source(in_memory_page, monkeypatch, html, page=BODY):
+    """`on_page` holding `page`, with `html` the paper's source."""
     monkeypatch.setattr(ef, "fetch_html", lambda _a: (html, SRC))
+    return on_page(in_memory_page, monkeypatch, page)
+
+
+def holding(block, children):
+    """`block` with `children` nested inside its type object."""
+    return {**block, block["type"]: {**block[block["type"]], "children": children}}
+
+
+def captions(page):
+    """The caption of each image on `page`: those at the top level, then those
+    one level below."""
+    top = notion_api.children(page.page_id)
+    below = [c for b in top if b["has_children"]
+             for c in notion_api.children(b["id"])]
+    return [pm._image_caption(b) for b in top + below if b["type"] == "image"]
 
 
 APPENDIX = figure("A1.F1", panel("A1.F1", 1, img("a")) + panel("A1.F1", 2, img("b")),
@@ -364,56 +383,46 @@ DRAWING = figure("S1.F2", SVG, "Figure 2: A drawing.")
 class TestTheInjector:
 
     @pytest.mark.parametrize("html", COMPOSITES, ids=COMPOSITE_IDS)
-    def test_a_dry_run_hands_the_composite_to_the_pdf_path(self, monkeypatch, tmp_path,
-                                                          html):
-        no_writes(monkeypatch)
-        source(monkeypatch, html + SINGLE)
+    def test_a_dry_run_hands_the_composite_to_the_pdf_path(
+            self, in_memory_page, monkeypatch, tmp_path, html):
+        page = source(in_memory_page, monkeypatch, html + SINGLE)
+        no_writes(monkeypatch, page)
         calls = pdf_render(monkeypatch, tmp_path, crops=[1])
-        rep = ef.inject_figures("page", "arxiv-id", apply=False)
+        rep = ef.inject_figures(page.page_id, "arxiv-id", apply=False)
         assert calls == [(("figure",), {"1"})]
         assert (rep["found"], rep["placed"], rep["composite"]) == (1, 1, ["1"])
         assert (rep["pdf_plan"], rep["pdf_fallback"]) == (["1"], 1)
         assert "unplaced" not in rep
 
-    def test_an_applied_run_uploads_the_crop_and_the_single_figure(self, monkeypatch,
-                                                                   tmp_path):
-        import notion_upload
-        import translate_fulltext
-
-        sent, uploads = [], []
-        source(monkeypatch, PANELS + SINGLE)
-        monkeypatch.setattr(translate_fulltext, "notion",
-                            lambda method, path, body=None: sent.append(body) or {})
-        monkeypatch.setattr(ef, "upload_image_from_url",
-                            lambda url: uploads.append(url) or "fid")
-        monkeypatch.setattr(notion_upload, "upload_image",
-                            lambda path: uploads.append(path) or "fid")
-        monkeypatch.setattr("time.sleep", lambda _s: None)
+    def test_an_applied_run_uploads_the_crop_and_the_single_figure(
+            self, in_memory_page, monkeypatch, tmp_path):
+        page = source(in_memory_page, monkeypatch, PANELS + SINGLE)
         pdf_render(monkeypatch, tmp_path, crops=[1])
-        rep = ef.inject_figures("page", "arxiv-id", apply=True)
-        assert uploads[0].endswith("/figure1.png") and uploads[1:] == [SRC + "plot.png"]
-        assert [c["image"]["caption"][0]["text"]["content"]
-                for body in sent for c in body["children"]] == [
-            "Figure 1: Two panels.", "Figure 2: One plot."]
+        rep = ef.inject_figures(page.page_id, "arxiv-id", apply=True)
+        assert [(uploaded_as(b), pm._image_caption(b))
+                for b in notion_api.children(page.page_id)
+                if b["type"] == "image"] == [
+            ("figure1.png", "Figure 1: Two panels."), ("plot.png", "Figure 2: One plot.")]
         assert (rep["placed"], rep["pdf_fallback"]) == (1, 1) and "pdf_plan" not in rep
 
     @pytest.mark.parametrize("html", [PANELS + SINGLE, PANELS],
                              ids=["with-a-single-figure", "all-composite"])
-    def test_a_forced_dry_run_counts_the_images_it_replaces(self, monkeypatch, tmp_path,
-                                                            html):
-        no_writes(monkeypatch)
-        source(monkeypatch, html,
+    def test_a_forced_dry_run_counts_the_images_it_replaces(
+            self, in_memory_page, monkeypatch, tmp_path, html):
+        page = source(in_memory_page, monkeypatch, html,
                BODY + [image("old1", "Figure 1: Panel (a) only."), image("hand", "")])
+        no_writes(monkeypatch, page)
         pdf_render(monkeypatch, tmp_path, crops=[1])
-        rep = ef.inject_figures("page", "arxiv-id", apply=False, force=True)
+        rep = ef.inject_figures(page.page_id, "arxiv-id", apply=False, force=True)
         assert (rep["replaced"], rep["kept_manual"], rep["pdf_plan"]) == (1, 1, ["1"])
 
-    def test_a_forced_run_that_places_nothing_keeps_the_old_images(self, monkeypatch,
-                                                                    tmp_path):
-        no_writes(monkeypatch)
-        source(monkeypatch, PANELS, BODY + [image("old1", "Figure 1: Panel (a) only.")])
+    def test_a_forced_run_that_places_nothing_keeps_the_old_images(
+            self, in_memory_page, monkeypatch, tmp_path):
+        page = source(in_memory_page, monkeypatch, PANELS,
+                      BODY + [image("old1", "Figure 1: Panel (a) only.")])
+        no_writes(monkeypatch, page)
         pdf_render(monkeypatch, tmp_path)
-        rep = ef.inject_figures("page", "arxiv-id", apply=False, force=True)
+        rep = ef.inject_figures(page.page_id, "arxiv-id", apply=False, force=True)
         assert (rep["replaced"], rep["pdf_plan"]) == (0, [])
         assert rep["unplaced"] == [{"label": "1", "reason": "not found in the PDF"}]
 
@@ -421,12 +430,12 @@ class TestTheInjector:
         ({"refused": [(1, "crop meets body text")]}, "crop refused: crop meets body text"),
         ({}, "not found in the PDF")],
         ids=["crop-refused", "not-found"])
-    def test_one_the_pdf_path_does_not_place_is_reported(self, monkeypatch, tmp_path,
-                                                         render, reason):
-        no_writes(monkeypatch)
-        source(monkeypatch, PANELS + SINGLE)
+    def test_one_the_pdf_path_does_not_place_is_reported(
+            self, in_memory_page, monkeypatch, tmp_path, render, reason):
+        page = source(in_memory_page, monkeypatch, PANELS + SINGLE)
+        no_writes(monkeypatch, page)
         pdf_render(monkeypatch, tmp_path, **render)
-        rep = ef.inject_figures("page", "arxiv-id", apply=False)
+        rep = ef.inject_figures(page.page_id, "arxiv-id", apply=False)
         assert rep["unplaced"] == [{"label": "1", "reason": reason}]
         assert (rep["placed"], rep["pdf_fallback"], rep["pdf_plan"]) == (1, 0, [])
 
@@ -435,87 +444,164 @@ class TestTheInjector:
         (APPENDIX + figure("A1.F2", img("x"), "Figure A.1: One image."), "A.1", 1)],
         ids=["numbered", "lettered"])
     def test_a_composite_whose_label_the_html_plans_is_reported_not_handed_on(
-            self, monkeypatch, tmp_path, html, label, placed):
-        no_writes(monkeypatch)
-        source(monkeypatch, html)
+            self, in_memory_page, monkeypatch, tmp_path, html, label, placed):
+        page = source(in_memory_page, monkeypatch, html)
+        no_writes(monkeypatch, page)
         calls = pdf_render(monkeypatch, tmp_path, crops=[label])
-        rep = ef.inject_figures("page", "arxiv-id", apply=False)
+        rep = ef.inject_figures(page.page_id, "arxiv-id", apply=False)
         assert calls == [] and (rep["composite"], rep["placed"]) == ([label], placed)
         assert rep["unplaced"] == [{"label": label, "reason": "label planned from HTML"}]
 
-    def test_a_pdf_that_fails_to_render_ends_a_dry_run_with_its_error(self, monkeypatch,
-                                                                      tmp_path):
-        no_writes(monkeypatch)
-        source(monkeypatch, PANELS + COLLISION)
+    def test_a_pdf_that_fails_to_render_ends_a_dry_run_with_its_error(
+            self, in_memory_page, monkeypatch, tmp_path):
+        page = source(in_memory_page, monkeypatch, PANELS + COLLISION)
+        no_writes(monkeypatch, page)
         calls = pdf_render(monkeypatch, tmp_path, error=RuntimeError("bad PDF"))
-        rep = ef.inject_figures("page", "arxiv-id", apply=False)
+        rep = ef.inject_figures(page.page_id, "arxiv-id", apply=False)
         assert calls[0][1] == {"1"} and rep["placed"] == 0
         assert rep["error"] == "PDF fetch or render failed: RuntimeError: bad PDF"
         assert not {"unplaced", "pdf_plan", "pdf_fallback"} & set(rep)
 
-    def test_figures_placed_after_several_blocks_are_all_counted(self, monkeypatch,
-                                                                 tmp_path):
-        no_writes(monkeypatch)
-        source(monkeypatch, figure("S1.F1", img("one"), "Figure 1: One.") + SINGLE
-               + figure("S1.F3", img("a") + img("b"), "Figure 3: Two."),
-               CITES + [para("m3", "Figure 3을 보라.")])
+    def test_figures_placed_after_several_blocks_are_all_counted(
+            self, in_memory_page, monkeypatch, tmp_path):
+        page = source(in_memory_page, monkeypatch,
+                      figure("S1.F1", img("one"), "Figure 1: One.") + SINGLE
+                      + figure("S1.F3", img("a") + img("b"), "Figure 3: Two."),
+                      CITES + [para("m3", "Figure 3을 보라.")])
+        no_writes(monkeypatch, page)
         pdf_render(monkeypatch, tmp_path, crops=[3])
-        rep = ef.inject_figures("page", "arxiv-id", apply=False)
+        rep = ef.inject_figures(page.page_id, "arxiv-id", apply=False)
         assert (rep["placed"], rep["pdf_fallback"], rep["pdf_plan"]) == (2, 1, ["3"])
 
-    def test_figures_with_no_image_are_planned_and_reported_as_printed(self, monkeypatch,
-                                                                       tmp_path):
-        no_writes(monkeypatch)
-        source(monkeypatch, DRAWING + figure("S1.F10", SVG, "Figure 10: Another.")
-               + figure("S1.F9", SVG, "Figure 9: A third."))
+    def test_figures_with_no_image_are_planned_and_reported_as_printed(
+            self, in_memory_page, monkeypatch, tmp_path):
+        page = source(in_memory_page, monkeypatch,
+                      DRAWING + figure("S1.F10", SVG, "Figure 10: Another.")
+                      + figure("S1.F9", SVG, "Figure 9: A third."))
+        no_writes(monkeypatch, page)
         pdf_render(monkeypatch, tmp_path, crops=[2],
                    refused=[(10, "the crop holds body prose")])
-        rep = ef.inject_figures("page", "arxiv-id", apply=False)
+        rep = ef.inject_figures(page.page_id, "arxiv-id", apply=False)
         assert (rep["no_image"], rep["pdf_plan"]) == (["2", "10", "9"], ["2"])
         assert rep["unplaced"] == [
             {"label": "9", "reason": "not found in the PDF"},
             {"label": "10", "reason": "crop refused: the crop holds body prose"}]
 
-    def test_a_lettered_label_is_planned_from_its_pdf_caption(self, monkeypatch, tmp_path):
-        no_writes(monkeypatch)
-        source(monkeypatch, APPENDIX + SINGLE)
+    def test_a_lettered_label_is_planned_from_its_pdf_caption(
+            self, in_memory_page, monkeypatch, tmp_path):
+        page = source(in_memory_page, monkeypatch, APPENDIX + SINGLE)
+        no_writes(monkeypatch, page)
         monkeypatch.setattr(pm, "fetch_pdf", lambda _s: drawn_pdf(
             tmp_path, ["Figure A.1: A drawn figure."]))
-        rep = ef.inject_figures("page", "arxiv-id", apply=False)
+        rep = ef.inject_figures(page.page_id, "arxiv-id", apply=False)
         assert rep["pdf_plan"] == ["A.1"] and "unplaced" not in rep
 
-    def test_a_lettered_label_is_reported_as_printed(self, monkeypatch, tmp_path):
-        no_writes(monkeypatch)
-        source(monkeypatch, APPENDIX + SINGLE)
+    def test_a_lettered_label_is_reported_as_printed(
+            self, in_memory_page, monkeypatch, tmp_path):
+        page = source(in_memory_page, monkeypatch, APPENDIX + SINGLE)
+        no_writes(monkeypatch, page)
         pdf_render(monkeypatch, tmp_path)
-        rep = ef.inject_figures("page", "arxiv-id", apply=False)
+        rep = ef.inject_figures(page.page_id, "arxiv-id", apply=False)
         assert rep["unplaced"] == [{"label": "A.1", "reason": "not found in the PDF"}]
+
+
+class TestANestedBlockThatCannotBeRead:
+    """An image nested under a block is counted only if that block's children
+    can be read."""
+
+    def page_with_a_nested_image(self, in_memory_page, monkeypatch):
+        blocks = [holding(b, [image("agent1", "")]) if b["id"] == "m1" else b
+                  for b in CITES]
+        return source(in_memory_page, monkeypatch, None, blocks)
+
+    @staticmethod
+    def reads_m1(method, path):
+        return method == "GET" and path.startswith("/blocks/m1/children")
+
+    def test_one_notion_cannot_find_holds_no_images(self, in_memory_page,
+                                                    monkeypatch):
+        page = self.page_with_a_nested_image(in_memory_page, monkeypatch)
+        page.fail_when("not_found", self.reads_m1)
+        rep = ef.inject_figures(page.page_id, "arxiv-id")
+        assert (rep["existing_images"], rep["error"]) == (0, ef.NO_HTML)
+
+    def test_one_notion_refuses_with_a_conflict_ends_the_run(self, in_memory_page,
+                                                             monkeypatch):
+        page = self.page_with_a_nested_image(in_memory_page, monkeypatch)
+        page.fail_when("conflict", self.reads_m1)
+        with pytest.raises(notion_api.Refused) as err:
+            ef.inject_figures(page.page_id, "arxiv-id")
+        assert err.value.status == 409
+
+    @pytest.mark.parametrize("kind, status", [("server_error", 503),
+                                              ("rate_limit", 429)])
+    def test_one_notion_fails_to_list_on_every_send_ends_the_run(
+            self, in_memory_page, monkeypatch, kind, status):
+        page = self.page_with_a_nested_image(in_memory_page, monkeypatch)
+        for _ in range(notion_api.MAX_SENDS):
+            page.fail_when(kind, self.reads_m1)
+        with pytest.raises(notion_api.Refused) as err:
+            ef.inject_figures(page.page_id, "arxiv-id")
+        assert err.value.status == status
+
+    def test_one_whose_read_gets_no_answer_ends_the_run(self, in_memory_page,
+                                                        monkeypatch):
+        page = self.page_with_a_nested_image(in_memory_page, monkeypatch)
+        for _ in range(notion_api.MAX_SENDS):
+            page.fail_when("dropped", self.reads_m1)
+        with pytest.raises(notion_api.NoResponse):
+            ef.inject_figures(page.page_id, "arxiv-id")
+
+    @staticmethod
+    def pdf_media_page(in_memory_page, monkeypatch):
+        """CITES with an image nested under m1 and m2, for the PDF media
+        injector, whose PDF renders nothing."""
+        page = in_memory_page([holding(b, [image(f"agent{b['id']}", "")])
+                               if b["id"] in ("m1", "m2") else b for b in CITES])
+        monkeypatch.setattr(pm, "fetch_pdf", lambda _s: "paper.pdf")
+        monkeypatch.setattr(pm, "render_media", lambda *_a, **_k: {})
+        return page
+
+    def test_the_pdf_media_injector_counts_ones_refused_as_holding_none_and_says_so(
+            self, in_memory_page, monkeypatch, capsys):
+        page = self.pdf_media_page(in_memory_page, monkeypatch)
+        page.fail_when("not_found", self.reads_m1)
+        page.fail_when("not_found", lambda method, path: path.startswith(
+            "/blocks/m2/children"))
+        rep = pm.inject(page.page_id, "paper.pdf", kinds=("figure",))
+        assert rep["existing"]["figure"] == 0
+        warning, = capsys.readouterr().err.splitlines()
+        assert re.search(r"\b2\b", warning)
+
+    def test_the_pdf_media_injector_ends_at_a_conflict(self, in_memory_page,
+                                                       monkeypatch):
+        page = self.pdf_media_page(in_memory_page, monkeypatch)
+        page.fail_when("conflict", self.reads_m1)
+        with pytest.raises(notion_api.Refused) as err:
+            pm.inject(page.page_id, "paper.pdf", kinds=("figure",))
+        assert err.value.status == 409
 
 
 class TestThePanelCaptionRepair:
 
-    def test_a_composite_figures_panel_caption_is_still_traced(self, monkeypatch):
-        monkeypatch.setattr(vs, "fetch_blocks", lambda _p: [image("i1", "(a) Panel 1.")])
+    def test_a_composite_figures_panel_caption_is_still_traced(
+            self, in_memory_page, monkeypatch):
+        page = in_memory_page([image("i1", "(a) Panel 1.")])
         monkeypatch.setattr(ef, "fetch_html", lambda _a: (PANELS, SRC))
-        rep = ef.recaption_page("page", "arxiv-id", apply=False)
+        rep = ef.recaption_page(page.page_id, "arxiv-id", apply=False)
         assert (rep["recaptioned"], rep["unmatched"]) == (1, [])
 
     def test_each_panel_caption_takes_the_caption_of_the_float_that_owns_it(
-            self, monkeypatch):
-        import translate_fulltext
-
+            self, in_memory_page, monkeypatch):
         named = figure("S1.F2", panel("S1.F2", 1, img("a")) + panel("S1.F2", 2, img("b")),
                        tag("Figure 2", "Named."))
         html = figure("S1.F1", named + panel("S1.F1", 3, img("c")), tag("Figure 1", "Parent."))
-        sent = []
-        monkeypatch.setattr(vs, "fetch_blocks", lambda _p: [
-            image("i1", "(a) Panel 1."), image("i3", "(c) Panel 3.")])
+        page = in_memory_page([image("i1", "(a) Panel 1."), image("i3", "(c) Panel 3.")])
         monkeypatch.setattr(ef, "fetch_html", lambda _a: (html, SRC))
-        monkeypatch.setattr(translate_fulltext, "notion", lambda method, path, body=None:
-                            sent.append((path, body["image"]["caption"][0]["text"]["content"])))
-        monkeypatch.setattr("time.sleep", lambda _s: None)
-        ef.recaption_page("page", "arxiv-id", apply=True)
-        assert sent == [("/blocks/i1", "Figure 2: Named."), ("/blocks/i3", "Figure 1: Parent.")]
+        ef.recaption_page(page.page_id, "arxiv-id", apply=True)
+        assert [(b["id"], pm._image_caption(b))
+                for b in notion_api.children(page.page_id)] == [
+            ("i1", "Figure 2: Named."), ("i3", "Figure 1: Parent.")]
 
 
 def drawn_pdf(tmp_path, captions):
@@ -529,50 +615,6 @@ def drawn_pdf(tmp_path, captions):
     path = tmp_path / "paper.pdf"
     doc.save(path)
     return str(path)
-
-
-class Page:
-    """An in-memory Notion page: reads, writes and uploads stay in the process.
-
-    `nested` is {block id: its child blocks}.
-    """
-
-    def __init__(self, monkeypatch, blocks, nested=()):
-        import notion_upload
-        import translate_fulltext
-
-        self.blocks, self.nested = list(blocks), dict(nested)
-        monkeypatch.setattr(translate_fulltext, "notion", self.notion)
-        monkeypatch.setattr(vs, "fetch_blocks", lambda _p: list(self.blocks))
-        monkeypatch.setattr(notion_upload, "upload_image", lambda _path: "fid")
-        monkeypatch.setattr(ef, "upload_image_from_url", lambda _url: "fid")
-        monkeypatch.setattr("time.sleep", lambda _s: None)
-
-    def notion(self, method, path, body=None):
-        bid = path.split("/blocks/")[1].split("/")[0]
-        if method == "GET":
-            return {"results": self.nested.get(bid, []), "has_more": False}
-        if body.get("archived"):
-            self.blocks = [b for b in self.blocks if b["id"] != bid]
-            self.nested = {k: [b for b in v if b["id"] != bid]
-                           for k, v in self.nested.items()}
-            return {}
-        assert body["children"], "a PATCH with no children"
-        at = (1 + [b["id"] for b in self.blocks].index(body["after"])
-              if "after" in body else len(self.blocks))
-        self.blocks[at:at] = [image(f"new{len(self.blocks)}.{k}",
-                                    c["image"]["caption"][0]["text"]["content"])
-                              for k, c in enumerate(body["children"])]
-        return {}
-
-    def captions(self):
-        return [pm._image_caption(b) for b in self.blocks + sum(self.nested.values(), [])
-                if b["type"] == "image"]
-
-    def sequence(self):
-        """Each top-level block: an image as its caption, any other as its id."""
-        return [pm._image_caption(b) if b["type"] == "image" else b["id"]
-                for b in self.blocks]
 
 
 CITES = [para("p", "본문 " * 600), para("m1", "Figure 1을 보라."),
@@ -594,164 +636,184 @@ class TestAnAppliedRun:
         ([], {"m1": [image("agent1", "")], "m2": [image("agent2", "")]})],
         ids=["panel-captions", "figure-captions", "nested-uncaptioned"])
     def test_force_replaces_the_images_of_an_all_composite_page(
-            self, monkeypatch, tmp_path, old, nested):
-        blocks = [dict(b, has_children=b["id"] in nested) for b in CITES] + old
-        page = Page(monkeypatch, blocks, nested)
+            self, in_memory_page, monkeypatch, tmp_path, old, nested):
+        blocks = [holding(b, nested[b["id"]]) if b["id"] in nested else b
+                  for b in CITES] + old
+        page = on_page(in_memory_page, monkeypatch, blocks)
         monkeypatch.setattr(ef, "fetch_html", lambda _a: (PANELS + PANELS2, SRC))
         monkeypatch.setattr(pm, "fetch_pdf", lambda _s: drawn_pdf(tmp_path, DRAWN))
-        rep = ef.inject_figures("page", "arxiv-id", apply=True, force=True)
-        assert page.captions() == OWN
+        rep = ef.inject_figures(page.page_id, "arxiv-id", apply=True, force=True)
+        assert captions(page) == OWN
         assert (rep["replaced"], rep["pdf_fallback"]) == (2, 2)
 
-    def test_force_replaces_the_images_of_a_page_of_single_figures(self, monkeypatch):
-        page = Page(monkeypatch, CITES + [image("old2", "Figure 2: Old plot.")])
+    def test_force_replaces_the_images_of_a_page_of_single_figures(
+            self, in_memory_page, monkeypatch):
+        page = on_page(in_memory_page, monkeypatch,
+                       CITES + [image("old2", "Figure 2: Old plot.")])
         monkeypatch.setattr(ef, "fetch_html", lambda _a: (SINGLE, SRC))
-        rep = ef.inject_figures("page", "arxiv-id", apply=True, force=True)
-        assert page.captions() == ["Figure 2: One plot."]
+        rep = ef.inject_figures(page.page_id, "arxiv-id", apply=True, force=True)
+        assert captions(page) == ["Figure 2: One plot."]
         assert (rep["replaced"], rep["placed"]) == (1, 1)
 
-    def test_a_figure_with_no_image_is_placed_from_the_pdf(self, monkeypatch, tmp_path):
-        page = Page(monkeypatch, CITES)
+    def test_a_figure_with_no_image_is_placed_from_the_pdf(
+            self, in_memory_page, monkeypatch, tmp_path):
+        page = on_page(in_memory_page, monkeypatch, CITES)
         monkeypatch.setattr(ef, "fetch_html", lambda _a: (PANELS + DRAWING, SRC))
         monkeypatch.setattr(pm, "fetch_pdf", lambda _s: drawn_pdf(tmp_path, DRAWN))
-        rep = ef.inject_figures("page", "arxiv-id", apply=True)
-        assert page.sequence() == ["p", "m1", OWN[0], "m2", "Figure 2: A drawing."]
+        rep = ef.inject_figures(page.page_id, "arxiv-id", apply=True)
+        assert layout(page) == ["p", "m1", OWN[0], "m2", "Figure 2: A drawing."]
         assert (rep["no_image"], rep["composite"], rep["pdf_fallback"]) == (["2"], ["1"], 2)
 
-    def test_every_cited_figure_goes_after_its_first_mention(self, monkeypatch, tmp_path):
-        page = Page(monkeypatch, CITES + [para("m3", "Figure 3을 보라."), para("q", "끝.")])
+    def test_every_cited_figure_goes_after_its_first_mention(
+            self, in_memory_page, monkeypatch, tmp_path):
+        page = on_page(in_memory_page, monkeypatch,
+                       CITES + [para("m3", "Figure 3을 보라."), para("q", "끝.")])
         html = PANELS + SINGLE + figure("S1.F3", SVG, "Figure 3: A drawing.")
         monkeypatch.setattr(ef, "fetch_html", lambda _a: (html, SRC))
         monkeypatch.setattr(pm, "fetch_pdf", lambda _s: drawn_pdf(
             tmp_path, DRAWN[:1] + ["Figure 3: Drawn three."]))
-        ef.inject_figures("page", "arxiv-id", apply=True)
-        assert page.sequence() == ["p", "m1", OWN[0], "m2", "Figure 2: One plot.",
-                                   "m3", "Figure 3: A drawing.", "q"]
+        ef.inject_figures(page.page_id, "arxiv-id", apply=True)
+        assert layout(page) == ["p", "m1", OWN[0], "m2", "Figure 2: One plot.",
+                                "m3", "Figure 3: A drawing.", "q"]
 
     def test_an_uncited_composite_teaser_goes_under_its_own_section_heading(
-            self, monkeypatch, tmp_path):
-        page = Page(monkeypatch, [para("p", "본문 " * 600), heading("h1", "1 Introduction"),
-                                  para("i", "서론."), heading("h2", "2 Method"),
-                                  para("m2", "Figure 2를 보라.")])
+            self, in_memory_page, monkeypatch, tmp_path):
+        page = on_page(in_memory_page, monkeypatch, [
+            para("p", "본문 " * 600), heading("h1", "1 Introduction"), para("i", "서론."),
+            heading("h2", "2 Method"), para("m2", "Figure 2를 보라.")])
         html = (section(1, "Introduction", PANELS + "<p>서론.</p>")
                 + section(2, "Method", figure("S2.F2", img("plot"), "Figure 2: One plot.")))
         monkeypatch.setattr(ef, "fetch_html", lambda _a: (html, SRC))
         monkeypatch.setattr(pm, "fetch_pdf", lambda _s: drawn_pdf(tmp_path, DRAWN[:1]))
-        ef.inject_figures("page", "arxiv-id", apply=True)
-        assert page.sequence() == ["p", "h1", OWN[0], "i", "h2", "m2", "Figure 2: One plot."]
+        ef.inject_figures(page.page_id, "arxiv-id", apply=True)
+        assert layout(page) == ["p", "h1", OWN[0], "i", "h2", "m2", "Figure 2: One plot."]
 
     @pytest.mark.parametrize("headings", [[], [heading("h1", "1 Introduction")]],
                              ids=["no-heading", "under-its-heading"])
     def test_an_uncited_figure_after_a_cited_composite_stays_after_it(
-            self, monkeypatch, tmp_path, headings):
-        page = Page(monkeypatch, [para("p", "본문 " * 600)] + headings
-                    + [para("m1", "Figure 1을 보라."), para("q", "다른 문단.")])
+            self, in_memory_page, monkeypatch, tmp_path, headings):
+        page = on_page(in_memory_page, monkeypatch,
+                       [para("p", "본문 " * 600)] + headings
+                       + [para("m1", "Figure 1을 보라."), para("q", "다른 문단.")])
         html = section(1, "Introduction", PANELS + SINGLE)
         monkeypatch.setattr(ef, "fetch_html", lambda _a: (html, SRC))
         monkeypatch.setattr(pm, "fetch_pdf", lambda _s: drawn_pdf(tmp_path, DRAWN[:1]))
-        ef.inject_figures("page", "arxiv-id", apply=True)
-        assert page.sequence()[-4:] == ["m1", OWN[0], "Figure 2: One plot.", "q"]
+        ef.inject_figures(page.page_id, "arxiv-id", apply=True)
+        assert layout(page)[-4:] == ["m1", OWN[0], "Figure 2: One plot.", "q"]
 
-    @pytest.mark.parametrize("failing, captions, counts, unplaced", [
+    def test_a_figure_with_no_anchor_lands_at_the_end_of_the_body(
+            self, in_memory_page, monkeypatch):
+        refs = [heading("hr", "References")] + [
+            para(f"r{n}", f"[{n}] A. Author. Title {n}. 2020.") for n in (1, 2, 3)]
+        page = on_page(in_memory_page, monkeypatch,
+                       [para("p", "본문 " * 600), para("q", "끝.")] + refs)
+        monkeypatch.setattr(ef, "fetch_html", lambda _a: (SINGLE, SRC))
+        ef.inject_figures(page.page_id, "arxiv-id", apply=True)
+        assert layout(page) == ["p", "q", "Figure 2: One plot.", "hr", "r1", "r2",
+                                "r3"]
+
+    @pytest.mark.parametrize("failing, left, counts, unplaced", [
         ("upload_image", ["Figure 2: One plot."], (1, 0),
          [{"label": "1", "reason": "upload failed"}]),
         ("upload_image_from_url", OWN[:1], (0, 1), None)],
         ids=["crop-reported", "html-image-left-out-as-before"])
-    def test_an_image_that_fails_to_upload_is_left_out(self, monkeypatch, tmp_path,
-                                                       failing, captions, counts, unplaced):
-        import notion_upload
-
-        page = Page(monkeypatch, CITES)
+    def test_an_image_that_fails_to_upload_is_left_out(
+            self, in_memory_page, monkeypatch, tmp_path, failing, left, counts, unplaced):
+        page = on_page(in_memory_page, monkeypatch, CITES)
         monkeypatch.setattr(notion_upload if failing == "upload_image" else ef, failing,
                             lambda _x: None)
         monkeypatch.setattr(ef, "fetch_html", lambda _a: (PANELS + SINGLE, SRC))
         monkeypatch.setattr(pm, "fetch_pdf", lambda _s: drawn_pdf(tmp_path, DRAWN[:1]))
-        rep = ef.inject_figures("page", "arxiv-id", apply=True)
-        assert page.captions() == captions
+        rep = ef.inject_figures(page.page_id, "arxiv-id", apply=True)
+        assert captions(page) == left
         assert (rep["placed"], rep["pdf_fallback"]) == counts
         assert rep.get("unplaced") == unplaced
 
     @pytest.mark.parametrize("second", [img("c") + img("d"), SVG],
                              ids=["composite", "no-image"])
     def test_floats_of_one_label_place_one_crop_with_the_first_caption(
-            self, monkeypatch, tmp_path, second):
-        page = Page(monkeypatch, BODY)
+            self, in_memory_page, monkeypatch, tmp_path, second):
+        page = on_page(in_memory_page, monkeypatch, BODY)
         html = (figure("S1.F3", img("a") + img("b"), "Figure 3: First.")
                 + figure("S1.F4", second, "Figure 3: Continued."))
         monkeypatch.setattr(ef, "fetch_html", lambda _a: (html, SRC))
         calls = pdf_render(monkeypatch, tmp_path, crops=[3])
-        rep = ef.inject_figures("page", "arxiv-id", apply=True)
-        assert calls[0][1] == {"3"} and page.captions() == ["Figure 3: First."]
+        rep = ef.inject_figures(page.page_id, "arxiv-id", apply=True)
+        assert calls[0][1] == {"3"} and captions(page) == ["Figure 3: First."]
         assert rep["pdf_fallback"] == 1
 
     @pytest.mark.parametrize("html", [PANELS + PANELS2, PANELS2 + PANELS],
                              ids=["in-document-order", "second-figure-first"])
-    def test_a_dry_run_plans_the_labels_the_applied_run_places(self, monkeypatch, tmp_path,
-                                                               html):
-        page = Page(monkeypatch, CITES)
+    def test_a_dry_run_plans_the_labels_the_applied_run_places(
+            self, in_memory_page, monkeypatch, tmp_path, html):
+        page = on_page(in_memory_page, monkeypatch, CITES)
         monkeypatch.setattr(ef, "fetch_html", lambda _a: (html, SRC))
         monkeypatch.setattr(pm, "fetch_pdf", lambda _s: drawn_pdf(tmp_path, DRAWN))
-        dry = ef.inject_figures("page", "arxiv-id", apply=False)
-        rep = ef.inject_figures("page", "arxiv-id", apply=True)
+        dry = ef.inject_figures(page.page_id, "arxiv-id", apply=False)
+        rep = ef.inject_figures(page.page_id, "arxiv-id", apply=True)
         assert dry["pdf_plan"] == ["1", "2"]
-        assert page.sequence() == ["p", "m1", OWN[0], "m2", OWN[1]]
+        assert layout(page) == ["p", "m1", OWN[0], "m2", OWN[1]]
         assert rep["pdf_fallback"] == 2 and "pdf_plan" not in rep
 
-    def test_a_lettered_crop_that_fails_to_upload_is_reported_as_printed(self, monkeypatch,
-                                                                         tmp_path):
-        import notion_upload
-
-        page = Page(monkeypatch, CITES)
+    def test_a_lettered_crop_that_fails_to_upload_is_reported_as_printed(
+            self, in_memory_page, monkeypatch, tmp_path):
+        page = on_page(in_memory_page, monkeypatch, CITES)
         monkeypatch.setattr(notion_upload, "upload_image", lambda _path: None)
         monkeypatch.setattr(ef, "fetch_html", lambda _a: (APPENDIX + SINGLE, SRC))
         pdf_render(monkeypatch, tmp_path, crops=["A.1"])
-        rep = ef.inject_figures("page", "arxiv-id", apply=True)
-        assert page.captions() == ["Figure 2: One plot."]
+        rep = ef.inject_figures(page.page_id, "arxiv-id", apply=True)
+        assert captions(page) == ["Figure 2: One plot."]
         assert rep["unplaced"] == [{"label": "A.1", "reason": "upload failed"}]
 
-    def test_a_pdf_that_fails_places_nothing_and_reports_the_error(self, monkeypatch):
-        page = Page(monkeypatch, CITES)
+    def test_a_pdf_that_fails_places_nothing_and_reports_the_error(
+            self, in_memory_page, monkeypatch):
+        page = on_page(in_memory_page, monkeypatch, CITES)
         monkeypatch.setattr(ef, "fetch_html", lambda _a: (PANELS + SINGLE, SRC))
         monkeypatch.setattr(pm, "fetch_pdf", pdf_down)
-        rep = ef.inject_figures("page", "arxiv-id", apply=True)
-        assert page.captions() == [] and rep["placed"] == 0
+        rep = ef.inject_figures(page.page_id, "arxiv-id", apply=True)
+        assert captions(page) == [] and rep["placed"] == 0
         assert rep["error"] == "PDF fetch or render failed: OSError: PDF down"
         assert "unplaced" not in rep
 
-    def test_a_forced_run_with_a_failing_pdf_archives_nothing(self, monkeypatch):
+    def test_a_forced_run_with_a_failing_pdf_archives_nothing(
+            self, in_memory_page, monkeypatch):
         old = [image("old1", "(a) Panel 1."), image("old2", "Figure 2: Old plot.")]
-        page = Page(monkeypatch, CITES + old)
+        page = on_page(in_memory_page, monkeypatch, CITES + old)
         monkeypatch.setattr(ef, "fetch_html", lambda _a: (PANELS + SINGLE, SRC))
         monkeypatch.setattr(pm, "fetch_pdf", pdf_down)
-        rep = ef.inject_figures("page", "arxiv-id", apply=True, force=True)
-        assert page.captions() == ["(a) Panel 1.", "Figure 2: Old plot."]
+        rep = ef.inject_figures(page.page_id, "arxiv-id", apply=True, force=True)
+        assert captions(page) == ["(a) Panel 1.", "Figure 2: Old plot."]
         assert (rep["replaced"], rep["placed"]) == (0, 0) and "error" in rep
 
-    def test_the_next_cycle_with_a_working_pdf_places_as_a_clean_run(self, monkeypatch,
-                                                                     tmp_path):
+    def test_the_next_cycle_with_a_working_pdf_places_as_a_clean_run(
+            self, in_memory_page, monkeypatch, tmp_path):
         monkeypatch.setattr(ef, "ensure_arxiv_id", lambda _p, apply: "arxiv-id")
         monkeypatch.setattr(ef, "fetch_html", lambda _a: (PANELS + SINGLE, SRC))
         working = lambda _s: drawn_pdf(tmp_path, DRAWN[:1])
-        clean = Page(monkeypatch, CITES)
+        clean = on_page(in_memory_page, monkeypatch, CITES)
         monkeypatch.setattr(pm, "fetch_pdf", working)
-        want = ef.heal_figures("page", apply=True)
-        page = Page(monkeypatch, CITES)
+        want = ef.heal_figures(clean.page_id, apply=True)
+        clean_layout = layout(clean)
+        page = on_page(in_memory_page, monkeypatch, CITES)
         monkeypatch.setattr(pm, "fetch_pdf", pdf_down)
-        assert "error" in ef.heal_figures("page", apply=True)
+        assert "error" in ef.heal_figures(page.page_id, apply=True)
         monkeypatch.setattr(pm, "fetch_pdf", working)
-        assert ef.heal_figures("page", apply=True) == want
-        assert page.sequence() == clean.sequence() == [
+        assert ef.heal_figures(page.page_id, apply=True) == want
+        assert layout(page) == clean_layout == [
             "p", "m1", OWN[0], "m2", "Figure 2: One plot."]
 
     @pytest.mark.parametrize("apply, fails", [(False, False), (True, False), (True, True)],
                              ids=["dry", "applied", "render-fails"])
-    def test_the_pdf_and_crops_it_made_are_gone_once_it_ends(self, monkeypatch, tmp_path,
-                                                             apply, fails):
-        import notion_upload
+    def test_the_pdf_and_crops_it_made_are_gone_once_it_ends(
+            self, in_memory_page, monkeypatch, tmp_path, apply, fails):
+        page = on_page(in_memory_page, monkeypatch, CITES)
 
-        Page(monkeypatch, CITES)
-        monkeypatch.setattr(notion_upload, "upload_image",
-                            lambda path: os.path.exists(path) and "fid")
+        def send_file(upload, path, content_type):
+            if not os.path.exists(path):
+                return "pending"
+            page.finish_upload(upload["id"])
+            return "uploaded"
+        monkeypatch.setattr(notion_upload, "send_file", send_file)
         monkeypatch.setattr(ef, "fetch_html", lambda _a: (PANELS + SINGLE, SRC))
         fetched, crop_dirs, render = [], [], pm.render_media
 
@@ -767,29 +829,38 @@ class TestAnAppliedRun:
             return media
         monkeypatch.setattr(pm, "fetch_pdf", fetch)
         monkeypatch.setattr(pm, "render_media", render_into)
-        rep = ef.inject_figures("page", "arxiv-id", apply=apply)
+        rep = ef.inject_figures(page.page_id, "arxiv-id", apply=apply)
         assert fetched == ["arxiv-id"] and rep.get("pdf_fallback") == (None if fails else 1)
         assert not (tmp_path / "paper.pdf").exists() and not os.path.exists(crop_dirs[0])
 
-    def test_a_pdf_its_source_names_on_disk_is_kept(self, monkeypatch, tmp_path):
-        Page(monkeypatch, CITES)
+    def test_a_pdf_its_source_names_on_disk_is_kept(
+            self, in_memory_page, monkeypatch, tmp_path):
+        page = on_page(in_memory_page, monkeypatch, CITES)
         monkeypatch.setattr(ef, "fetch_html", lambda _a: (PANELS + SINGLE, SRC))
         pdf = drawn_pdf(tmp_path, DRAWN[:1])
-        rep = ef.inject_figures("page", pdf, apply=True)
+        rep = ef.inject_figures(page.page_id, pdf, apply=True)
         assert rep["pdf_fallback"] == 1 and os.path.exists(pdf)
 
     def test_a_composite_whose_label_the_html_plans_is_reported_as_in_a_dry_run(
-            self, monkeypatch, tmp_path):
-        page = Page(monkeypatch, CITES)
+            self, in_memory_page, monkeypatch, tmp_path):
+        page = on_page(in_memory_page, monkeypatch, CITES)
         monkeypatch.setattr(ef, "fetch_html", lambda _a: (COLLISION, SRC))
         monkeypatch.setattr(pm, "fetch_pdf", lambda _s: drawn_pdf(
             tmp_path, ["Figure 3: Drawn three.", "Figure 4: Drawn four."]))
-        dry = ef.inject_figures("page", "arxiv-id", apply=False)
-        rep = ef.inject_figures("page", "arxiv-id", apply=True)
-        assert sorted(page.captions()) == ["Figure 3: Second part.", "Figure 4: Other."]
+        dry = ef.inject_figures(page.page_id, "arxiv-id", apply=False)
+        rep = ef.inject_figures(page.page_id, "arxiv-id", apply=True)
+        assert sorted(captions(page)) == ["Figure 3: Second part.", "Figure 4: Other."]
         assert dry["unplaced"] == rep["unplaced"] == [
             {"label": "3", "reason": "label planned from HTML"}]
         assert (dry["pdf_fallback"], rep["pdf_fallback"]) == (0, 0)
+
+    def test_a_caption_over_the_block_limit_is_cut_to_fit(
+            self, in_memory_page, monkeypatch):
+        long = "Figure 2: " + "A plot of one quantity against another. " * 60
+        page = source(in_memory_page, monkeypatch, figure("S1.F2", img("plot"), long),
+                      CITES)
+        ef.inject_figures(page.page_id, "arxiv-id", apply=True)
+        assert [len(c) for c in captions(page)] == [1900]
 
 
 def healer_with_figures(in_memory_page, monkeypatch, fig):
@@ -821,11 +892,11 @@ def test_the_healer_journal_names_each_unplaced_figure(in_memory_page, monkeypat
 
 
 def test_the_healer_journal_names_a_pdf_that_failed(in_memory_page, monkeypatch, capsys):
-    no_writes(monkeypatch)
-    source(monkeypatch, PANELS)
+    page = source(in_memory_page, monkeypatch, PANELS)
+    no_writes(monkeypatch, page)
     monkeypatch.setattr(pm, "fetch_pdf", pdf_down)
     pid = healer_with_figures(in_memory_page, monkeypatch,
-                              ef.inject_figures("pg", "arxiv-id"))
+                              ef.inject_figures(page.page_id, "arxiv-id"))
     hp.heal([pid], apply=True)
     assert figure_journal(capsys) == [
         f"  {pid}: FIGURES error PDF fetch or render failed: OSError: PDF down"]
@@ -833,11 +904,11 @@ def test_the_healer_journal_names_a_pdf_that_failed(in_memory_page, monkeypatch,
 
 def test_the_healer_journal_is_quiet_on_a_paper_with_no_html(in_memory_page, monkeypatch,
                                                              capsys):
-    no_writes(monkeypatch)
-    source(monkeypatch, None)
+    page = source(in_memory_page, monkeypatch, None)
+    no_writes(monkeypatch, page)
     monkeypatch.setattr(ef, "fetch_html", lambda _a: (None, None))
     pid = healer_with_figures(in_memory_page, monkeypatch,
-                              ef.inject_figures("pg", "arxiv-id"))
+                              ef.inject_figures(page.page_id, "arxiv-id"))
     hp.heal([pid], apply=True)
     assert figure_journal(capsys) == []
 

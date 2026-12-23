@@ -752,18 +752,24 @@ class TestFailingAChosenRequest:
                 "rich_text": [text("b")]}})
         assert texts(notion_api.children(page.page_id)) == ["a"]
 
-    def test_a_conflict_is_refused_at_once(self, in_memory_page):
+    @pytest.mark.parametrize("kind, status, code", [
+        ("conflict", 409, "conflict_error"),
+        ("not_found", 404, "object_not_found")])
+    def test_a_conflict_or_a_not_found_is_refused_at_once(
+            self, in_memory_page, kind, status, code):
         page = in_memory_page()
-        page.fail_when("conflict", lambda method, path: True)
+        page.fail_when(kind, lambda method, path: True)
         with pytest.raises(notion_api.Refused) as err:
             page.send("GET", "/users/me", None)
-        assert (err.value.status, err.value.code) == (409, "conflict_error")
+        assert (err.value.status, err.value.code) == (status, code)
         assert page.send("GET", "/users/me", None)["type"] == "bot"
 
-    def test_a_conflict_cannot_have_applied(self, in_memory_page):
+    @pytest.mark.parametrize("kind", ["conflict", "not_found"])
+    def test_a_conflict_or_a_not_found_cannot_have_applied(self, in_memory_page,
+                                                           kind):
         page = in_memory_page()
         with pytest.raises(ValueError):
-            page.fail_when("conflict", lambda method, path: True, applied=True)
+            page.fail_when(kind, lambda method, path: True, applied=True)
 
     def test_failures_set_one_after_another_each_fail_their_request(
             self, in_memory_page):

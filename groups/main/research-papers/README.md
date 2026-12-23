@@ -248,7 +248,9 @@ nothing reads the budget.
 ## Calling Notion
 
 A script reaches Notion through `notion_api` (standard library only) by naming
-an operation; it builds no request and never sleeps between requests. Scripts
+an operation; it builds no request and never sleeps between requests, but for
+the upload helper: `notion_upload.upload_image` tries a file's upload (start
+and file send) up to four times and waits 2 s after each failed try. Scripts
 not yet moved still use the shared writer `translate_fulltext.notion` and
 `notion_retry`, and read pages through `verify_sections.fetch_blocks`, which
 sends through the client; a moved script calls none of them.
@@ -265,7 +267,7 @@ page; the API version is `notion_api.VERSION`, `2022-06-28`.
 | `update_page(page_id, properties)`, `archive_page(page_id)` | yes |
 | `append(parent_id, children, after=None)`: returns the blocks created | no |
 | `create_page(parent, properties, children=None)` | no |
-| `start_upload(filename, content_type)`: returns the upload; the file goes to its `upload_url` | no |
+| `start_upload(filename, content_type)`: returns the upload; `notion_upload.send_file` sends the file to its `upload_url` | no |
 
 - **The retry rule.** A rate limit (429) is always sent again, after the
   server's `Retry-After` (doubling when it states none, or no finite number of
@@ -350,8 +352,9 @@ again; the healer prints a removal without a completion.
 `tests/in_memory_page.py` holds `InMemoryPage`, a transport for `notion_api`
 that answers each request as Notion does, so the client's retry, paging,
 batching and spacing run for real above it. The `in_memory_page` fixture
-(`tests/conftest.py`) installs one, skips the client's waits and sets a
-stand-in `NOTION_TOKEN`:
+(`tests/conftest.py`) installs one, skips the client's waits and the upload
+helper's, sets a stand-in `NOTION_TOKEN`, and marks each file `notion_upload.send_file` sends as taken
+by its upload, unread:
 
 ```python
 def test_a_repair_drops_the_second_block(in_memory_page):
@@ -374,8 +377,9 @@ read such content.
   returned or the error raised, never on the order of requests.
 - `page.fail_next(kind, applied=False)` makes the next request fail as
   `"rate_limit"` (429 with a stated wait, never applied), `"server_error"`
-  (503), `"dropped"` (no answer) or `"conflict"` (409 `conflict_error`, never
-  applied); `applied=True` applies it first.
+  (503), `"dropped"` (no answer), `"conflict"` (409 `conflict_error`, never
+  applied) or `"not_found"` (404 `object_not_found`, never applied);
+  `applied=True` applies it first.
   `page.fail_next_append(kind, applied=False)` fails the next append alike, and
   `page.fail_when(kind, matches, applied=False)` the first request
   `matches(method, path)` accepts (`nth_append(n)`: the n-th append), each
@@ -525,17 +529,40 @@ NOTION_TOKEN=... python3 groups/main/research-papers/tools/notion_probe.py --pag
   joins the HTML figures as the first float in document order with that label
   (id, label, own caption, source section), placed in the same pass, so
   `figure_anchors` and the numeric order within an anchor treat it as any other
-  figure; `--force` archives the page's old images first, unless nothing would
-  replace them. A composite whose label another float plans, and one the PDF
-  path does not place (crop refused, label not found in the PDF, upload failed),
-  is listed in the injector's `unplaced` and the healer's `FIGURES not placed:`
-  line, and no image of it goes up. A PDF fetch or render that raises ends the
-  run before anything is archived or placed, HTML figures included: the report's
-  `error` names it and the healer prints `FIGURES error`. The healer never
-  retries a page that holds its captioned figures, so a page given only its HTML
-  figures would keep the gaps of one transient failure, and a forced run would
-  have archived good images for nothing; with nothing placed, the next cycle runs
-  it as a clean page. The injector removes the PDF it fetched and its crops once
+  figure. `--force` replaces the page's old images, unless nothing would replace
+  them: the placement is planned on the page without them, the new images go up
+  first, and the old ones are archived once every placement succeeded, each one
+  tried; an old image whose archive fails is left beside its new one, and the
+  run raises `OldImagesLeftError`, saying how many of how many are left. Here
+  and in `extract_pdf_media.inject`, a placement write of an applied run that
+  fails ends the run with the page as it was (`undone_on_failure`): a placement
+  adds top-level images only, so every top-level image the page did not hold at
+  the run's first read is archived, whatever its caption, then the failure is
+  raised; when an archive fails too, `PlacementNotUndoneError` is raised
+  instead, its text naming both, so the healer's line shows a page left with
+  part of a run's images. The next cycle runs a clean page only when that
+  removal succeeded. After `PlacementNotUndoneError` here, first archive by hand
+  each top-level image the run left whose caption is not a figure's (a table, an
+  algorithm): a forced run keeps such an image as one placed by hand and places
+  another copy; then a forced run replaces the rest, which carry a figure
+  caption (`_has_our_caption`). In `extract_pdf_media`, a forced run with the
+  same kinds replaces every image of those kinds, the ones the run left
+  included. Old images left beside their new ones (`OldImagesLeftError`) are
+  ones a forced run of that injector replaces; in `extract_pdf_media` that run
+  also left the flattened text its images replace unarchived, which the forced
+  run archives. The healer clears neither: `heal_figures` forces a page only
+  while none of its images carries a figure caption, and that forced run keeps
+  the non-figure images as above; `heal_pdf_media` never forces. A composite
+  whose label another float plans, and one the PDF path does not place (crop
+  refused, label not found in the PDF, upload failed), is listed in the
+  injector's `unplaced` and the healer's `FIGURES not placed:` line, and no
+  image of it goes up. A PDF fetch or render that raises ends the run before
+  anything is archived or placed, HTML figures included: the report's `error`
+  names it and the healer prints `FIGURES error`. The healer never retries a
+  page that holds its captioned figures, so a page given only its HTML figures
+  would keep the gaps of one transient failure, and a forced run would have
+  archived good images for nothing; with nothing placed, the next cycle runs it
+  as a clean page. The injector removes the PDF it fetched and its crops once
   placement ends, dry run or applied. A table, or a float with no figure label
   (an algorithm, a listing), is never composite and never reported. A dry run
   lists `composite` and the labels placed from the PDF (`pdf_plan`);

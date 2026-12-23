@@ -39,9 +39,9 @@ EMPTY_PROPERTY = {"title": [], "rich_text": [], "url": None, "number": None,
 SCHEMA = {"title": {}, "rich_text": {}, "url": {},
           "number": {"format": "number"}, "select": {"options": []},
           "multi_select": {"options": []}}
-FAILURES = ("rate_limit", "server_error", "dropped", "conflict")
+FAILURES = ("rate_limit", "server_error", "dropped", "conflict", "not_found")
 # Failures Notion answers without applying the request.
-UNAPPLIED = ("rate_limit", "conflict")
+UNAPPLIED = ("rate_limit", "conflict", "not_found")
 # Keys under which a request names an object by its id.
 ID_KEYS = ("id", "after", "page_id", "database_id", "block_id", "start_cursor")
 
@@ -80,6 +80,19 @@ def plain(block: dict) -> str:
 def texts(blocks: list) -> list:
     """The `plain` text of each block."""
     return [plain(b) for b in blocks]
+
+
+def layout(page: "InMemoryPage") -> list:
+    """Each top-level block of `page`, read through `notion_api`: an image as
+    its caption's text, any other block as its id."""
+    return [_plain(b["image"]["caption"]) if b["type"] == "image" else b["id"]
+            for b in notion_api.children(page.page_id)]
+
+
+def uploaded_as(image: dict) -> str:
+    """The name of the file an image block, as the page reads it, was
+    uploaded as."""
+    return image["image"]["file"]["url"].rsplit("/", 1)[1]
 
 
 class InMemoryPage:
@@ -156,7 +169,7 @@ class InMemoryPage:
 
         Raises:
             notion_api.Refused: Notion would refuse it, or a rate limit, a
-                server error or a conflict was set to fail it.
+                server error, a conflict or a not found was set to fail it.
             notion_api.NoResponse: A dropped connection was set to fail it.
         """
         request = f"{method} {path}"
@@ -724,4 +737,9 @@ def _failure(request, kind):
         return notion_api.Refused(
             request, 409, "conflict_error",
             "Conflict occurred while saving. Please try again.")
+    if kind == "not_found":
+        return notion_api.Refused(
+            request, 404, "object_not_found",
+            "Could not find the object. Make sure the relevant pages and "
+            "databases are shared with your integration.")
     return notion_api.NoResponse(f"{request}: no response: connection dropped")

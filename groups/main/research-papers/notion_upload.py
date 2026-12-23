@@ -5,8 +5,8 @@ so figures never leave the owner's Notion — required for copyrighted/personal
 source material, and immune to public-link rot.
 
 Flow (Notion File Upload API):
-  1. POST /v1/file_uploads            -> {id, upload_url, status:"pending"}
-  2. POST <upload_url> (multipart)    -> status:"uploaded"
+  1. notion_api.start_upload          -> {id, upload_url, status:"pending"}
+  2. send_file: POST <upload_url> (multipart) -> status:"uploaded"
   3. reference it in a block:  {"type":"file_upload","file_upload":{"id":...}}
 
   from notion_upload import upload_image, image_block, migrate_page_catbox_images
@@ -21,36 +21,26 @@ import mimetypes
 import os
 import subprocess
 import time
-import urllib.error
 import urllib.request
 
-API = "https://api.notion.com/v1"
-VERSION = "2022-06-28"
+import notion_api
 
 
-def _headers():
-    tok = os.environ.get("NOTION_TOKEN")
-    if not tok:
-        raise SystemExit("NOTION_TOKEN must be set")
-    return {"Authorization": f"Bearer {tok}", "Notion-Version": VERSION}
+def send_file(upload: dict, path: str, content_type: str) -> str:
+    """Sends the file at `path` to a started upload as a multipart form, with
+    the client's token and API version.
 
-
-def _api(method, path, body=None, tries=10):
-    last = None
-    for a in range(tries):
-        try:
-            h = dict(_headers()); h["Content-Type"] = "application/json"
-            req = urllib.request.Request(
-                API + path, data=json.dumps(body).encode() if body else None,
-                method=method, headers=h)
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                return json.load(resp)
-        except urllib.error.HTTPError as e:
-            last = e
-            if e.code == 429:
-                time.sleep(float(e.headers.get("Retry-After", 5)) + 2 * a); continue
-            raise
-    raise last
+    Returns:
+        The upload's status in Notion's answer, `uploaded` once it took the
+        file.
+    """
+    r = subprocess.run(
+        ["curl", "-s", "-X", "POST", upload["upload_url"],
+         "-H", f"Authorization: Bearer {notion_api.token()}",
+         "-H", f"Notion-Version: {notion_api.VERSION}",
+         "-F", f"file=@{path};type={content_type}"],
+        capture_output=True, text=True, timeout=180)
+    return json.loads(r.stdout)["status"]
 
 
 def upload_image(path, tries=4):
@@ -59,18 +49,11 @@ def upload_image(path, tries=4):
     ctype = mimetypes.guess_type(path)[0] or "image/png"
     for _ in range(tries):
         try:
-            up = _api("POST", "/file_uploads", {"filename": name, "content_type": ctype})
-            fid, url = up["id"], up.get("upload_url", f"{API}/file_uploads/{up['id']}/send")
-            # multipart send via curl (urllib multipart is fiddly); honor Notion headers
-            r = subprocess.run(
-                ["curl", "-s", "-X", "POST", url,
-                 "-H", f"Authorization: Bearer {os.environ['NOTION_TOKEN']}",
-                 "-H", f"Notion-Version: {VERSION}",
-                 "-F", f"file=@{path};type={ctype}"],
-                capture_output=True, text=True, timeout=180)
-            if json.loads(r.stdout).get("status") == "uploaded":
-                return fid
-        except Exception:
+            up = notion_api.start_upload(name, ctype)
+            if send_file(up, path, ctype) == "uploaded":
+                return up["id"]
+        except (notion_api.NotionError, subprocess.SubprocessError, OSError,
+                ValueError):
             pass
         time.sleep(2)
     return None
@@ -96,17 +79,6 @@ def _download(url, dest):
         return False
 
 
-def fetch_blocks(page_id):
-    blocks, cur = [], None
-    while True:
-        d = _api("GET", f"/blocks/{page_id}/children?page_size=100"
-                 + (f"&start_cursor={cur}" if cur else ""))
-        blocks += d.get("results", [])
-        if not d.get("has_more"):
-            return blocks
-        cur = d["next_cursor"]
-
-
 def migrate_page_catbox_images(page_id, workdir, apply=False):
     """Replace each external catbox/litterbox image block with a Notion-hosted
     upload of the same image, in place (preserves position). Returns a report.
@@ -115,7 +87,7 @@ def migrate_page_catbox_images(page_id, workdir, apply=False):
     new (file_upload) image right after the old one, then archive the old.
     """
     os.makedirs(workdir, exist_ok=True)
-    blocks = fetch_blocks(page_id)
+    blocks = notion_api.children(page_id)
     report = {"page": page_id, "found": 0, "migrated": 0, "failed": []}
     for b in blocks:
         if b["type"] != "image":
@@ -137,11 +109,9 @@ def migrate_page_catbox_images(page_id, workdir, apply=False):
         if not fid:
             report["failed"].append(url); continue
         # insert new image after the old, then archive the old
-        _api("PATCH", f"/blocks/{page_id}/children",
-             {"children": [image_block(fid)], "after": b["id"]})
-        _api("PATCH", f"/blocks/{b['id']}", {"archived": True})
+        notion_api.append(page_id, [image_block(fid)], after=b["id"])
+        notion_api.archive_block(b["id"])
         report["migrated"] += 1
-        time.sleep(0.4)
     return report
 
 

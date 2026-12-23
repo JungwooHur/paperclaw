@@ -205,12 +205,11 @@ class TestAPagePlacedBeforeTheFix:
     source caption it is compared with. Every tool that tells which table an
     image shows must still recognise those images."""
 
-    def test_its_tables_still_read_as_placed(self, monkeypatch):
+    def test_its_tables_still_read_as_placed(self, in_memory_page, monkeypatch):
         # Otherwise every such page gets a second copy of the table.
-        page = BODY + [img("i1", NEAR_DOUBLED)]
-        monkeypatch.setattr(vs, "fetch_blocks", lambda _p: page)
+        page = in_memory_page(BODY + [img("i1", NEAR_DOUBLED)])
         monkeypatch.setattr(ef, "fetch_html", lambda _a: (table_html(NEAR), "stub"))
-        rep = et.inject_tables("page", "arxiv-id", apply=False)
+        rep = et.inject_tables(page.page_id, "arxiv-id", apply=False)
         assert rep.get("skipped_existing") is True
         assert "would_place" not in rep
 
@@ -225,14 +224,14 @@ class TestAPagePlacedBeforeTheFix:
             read, NEAR_DOUBLED)
 
     @pytest.mark.parametrize("shape, on_page", PLACED, ids=PLACED_IDS)
-    def test_a_forced_run_replaces_its_image(self, monkeypatch, shape, on_page):
+    def test_a_forced_run_replaces_its_image(self, in_memory_page, monkeypatch, shape,
+                                             on_page):
         # Matched on the new caption only, the old image stayed beside its
         # replacement, and no caption repeats for the dedup to find.
-        page = BODY + [img("i1", on_page)]
+        page = in_memory_page(BODY + [img("i1", on_page)])
         html = table_html(NEAR, shape=shape)
-        monkeypatch.setattr(vs, "fetch_blocks", lambda _p: page)
         monkeypatch.setattr(ef, "fetch_html", lambda _a: (html, "stub"))
-        rep = et.inject_tables("page", "arxiv-id", apply=False, force=True)
+        rep = et.inject_tables(page.page_id, "arxiv-id", apply=False, force=True)
         assert rep["would_replace"] == 1
 
     def test_a_table_split_out_of_a_shared_id_is_matched_by_its_own(self):
@@ -297,7 +296,8 @@ class TestAPanelCaptionPlacedBeforeTheFix:
     @pytest.mark.parametrize("on_page", [
         "(a) Rollouts on a 5×55\\times 5 grid.", "(a) Rollouts on a 5×5 grid."],
         ids=["doubled", "clean"])
-    def test_it_is_still_traced_to_its_figure(self, monkeypatch, on_page):
+    def test_it_is_still_traced_to_its_figure(self, in_memory_page, monkeypatch,
+                                              on_page):
         # Read only the old way, the markup no longer holds a clean caption.
         html = ('<figure id="S2.F2" class="ltx_figure">'
                 '<figure id="S2.F2.sf1" class="ltx_figure ltx_figure_panel">'
@@ -305,12 +305,11 @@ class TestAPanelCaptionPlacedBeforeTheFix:
                 f'<figcaption>(a) Rollouts on a {GRID} grid.</figcaption></figure>'
                 f'<figcaption class="ltx_caption">Figure 2: Rollouts from {START}.'
                 '</figcaption></figure>')
-        page = [{"id": "i1", "type": "image", "image": {"caption": [
-            {"plain_text": on_page}]}}]
-        monkeypatch.setattr(vs, "fetch_blocks", lambda _p: page)
+        page = in_memory_page([{"id": "i1", "type": "image", "image": {
+            "caption": [{"plain_text": on_page}]}}])
         monkeypatch.setattr(ef, "fetch_html",
                             lambda _a: (html, "https://render.example/html/paper/"))
-        rep = ef.recaption_page("page", "arxiv-id", apply=False)
+        rep = ef.recaption_page(page.page_id, "arxiv-id", apply=False)
         assert (rep["recaptioned"], rep["unmatched"]) == (1, [])
 
 
@@ -320,19 +319,14 @@ class TestNothingRepairsThemOnItsOwn:
     there. (The table injector's case is `test_its_tables_still_read_as_placed`.)
     Repairing them is a decision about pages a person may have arranged."""
 
-    def no_writes(self, monkeypatch):
-        import translate_fulltext
-
-        def refuse(*_a, **_k):
-            raise AssertionError("wrote to Notion")
-        monkeypatch.setattr(translate_fulltext, "notion", refuse)
-
-    def test_the_figure_healer_leaves_its_figures_alone(self, monkeypatch):
-        self.no_writes(monkeypatch)
-        page = BODY + [img("f2", "Figure 2: Rollouts on a 5×55\\times 5 grid.")]
+    def test_the_figure_healer_leaves_its_figures_alone(self, in_memory_page,
+                                                        monkeypatch):
+        page = in_memory_page(
+            BODY + [img("f2", "Figure 2: Rollouts on a 5×55\\times 5 grid.")])
+        before = notion_api.children(page.page_id)
         monkeypatch.setattr(ef, "arxiv_id_from_page", lambda _p: "arxiv-id")
-        monkeypatch.setattr(vs, "fetch_blocks", lambda _p: page)
-        assert ef.heal_figures("page", apply=True)["skipped_existing"] is True
+        assert ef.heal_figures(page.page_id, apply=True)["skipped_existing"] is True
+        assert notion_api.children(page.page_id) == before
 
     def test_the_reference_healer_leaves_its_list_alone(self, in_memory_page):
         import datetime

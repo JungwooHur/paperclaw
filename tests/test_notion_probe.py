@@ -1,6 +1,5 @@
 """What the Notion probe keeps of an answer, and how two answers' shapes compare."""
 import importlib.util
-import io
 import json
 import os
 import re
@@ -10,6 +9,7 @@ import types
 import pytest
 
 import notion_api
+import notion_upload
 from conftest import SCRIPTS
 
 _SPEC = importlib.util.spec_from_file_location(
@@ -286,21 +286,23 @@ class TestReportingAFailure:
 
 class TestSendingTheImage:
 
-    def test_it_carries_the_client_s_headers_with_its_form_type(
-            self, monkeypatch):
-        monkeypatch.setenv("NOTION_TOKEN", "test-token")
+    def test_it_goes_by_the_upload_helper_s_send(self, monkeypatch):
         sent = []
 
-        def urlopen(req, timeout):
-            sent.append(req)
-            return io.BytesIO(b'{"status": "uploaded"}')
+        def send_file(upload, path, content_type):
+            with open(path, "rb") as fh:
+                sent.append((upload["upload_url"], fh.read(), content_type))
+            return "uploaded"
 
-        monkeypatch.setattr(probe.urllib.request, "urlopen", urlopen)
+        monkeypatch.setattr(notion_upload, "send_file", send_file)
         probe._send_png({"upload_url": "https://upload.test/send"})
-        headers = {k.lower(): v for k, v in sent[0].header_items()}
-        assert headers["authorization"] == "Bearer test-token"
-        assert headers["notion-version"] == notion_api.VERSION
-        assert headers["content-type"].startswith("multipart/form-data; ")
+        assert sent == [("https://upload.test/send", probe._png(), "image/png")]
+
+    def test_an_image_not_taken_fails_the_probe(self, monkeypatch):
+        monkeypatch.setattr(notion_upload, "send_file",
+                            lambda upload, path, content_type: "pending")
+        with pytest.raises(RuntimeError, match="'pending'"):
+            probe._send_png({"upload_url": "https://upload.test/send"})
 
 
 def recorded():

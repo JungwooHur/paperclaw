@@ -16,6 +16,7 @@ import fitz
 
 import extract_paper_figures as ef
 import extract_pdf_media as pm
+import notion_api
 
 TITLE = "A Study of Structured Reasoning under Tree Search"
 
@@ -90,17 +91,31 @@ class TestWhichComesFirst:
 
 class TestAPublisherUrlIsNotReplaced:
 
-    def test_the_title_is_not_resolved_when_the_page_has_a_url(self, monkeypatch):
-        page = {"properties": {
-            "Paper Pages": {"type": "title", "title": [{"plain_text": TITLE}]},
-            "Paper URL": {"type": "url",
-                          "url": "https://www.nature.com/articles/s00000-000-00000-x"}}}
-        calls = []
-        monkeypatch.setattr("translate_fulltext.notion",
-                            lambda method, path, body=None, **kw: calls.append(method) or page)
+    def test_the_title_is_not_resolved_when_the_page_has_a_url(self, in_memory_page,
+                                                                monkeypatch):
+        url = "https://www.nature.com/articles/s00000-000-00000-x"
+        page = in_memory_page(properties={
+            "Paper Pages": {"id": "title", "type": "title",
+                            "title": [{"plain_text": TITLE}]},
+            "Paper URL": {"id": "url", "type": "url", "url": url}})
         import resolve_arxiv
         monkeypatch.setattr(resolve_arxiv, "resolve",
                             lambda title: {"arxiv_id": "preprint-id",
                                            "title": TITLE, "url": "https://example.org/preprint"})
-        assert ef.ensure_arxiv_id("page", apply=True) is None
-        assert "PATCH" not in calls
+        assert ef.ensure_arxiv_id(page.page_id, apply=True) is None
+        assert notion_api.page(page.page_id)["properties"]["Paper URL"]["url"] == url
+
+    def test_the_healer_renders_the_paper_from_its_publisher_s_pdf(
+            self, in_memory_page, monkeypatch):
+        url = "https://www.nature.com/articles/s00000-000-00000-x"
+        page = in_memory_page(properties={
+            "Paper Pages": {"id": "title", "type": "title",
+                            "title": [{"plain_text": TITLE}]},
+            "Paper URL": {"id": "url", "type": "url", "url": url}})
+
+        def no_pdf(*_):
+            raise AssertionError("fetched the PDF for a page with no body")
+        monkeypatch.setattr(pm, "fetch_pdf", no_pdf)
+        rep = pm.heal_pdf_media(page.page_id, apply=True)
+        assert (rep["source"], rep["deferred"]) == (
+            f"{url}.pdf", "no body text to anchor against")
