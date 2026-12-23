@@ -38,11 +38,11 @@ def main() -> int:
     """`page_kind.py --page <id>` prints `paper` or `lecture`."""
     import argparse
 
-    from translate_fulltext import notion
+    import notion_api
 
     ap = argparse.ArgumentParser(description="Is this DB page a paper?")
     ap.add_argument("--page", required=True)
-    page = notion("GET", f"/pages/{ap.parse_args().page}")
+    page = notion_api.page(ap.parse_args().page)
     print("paper" if is_paper(page) else "lecture")
     return 0
 

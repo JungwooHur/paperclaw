@@ -249,10 +249,12 @@ nothing reads the budget.
 
 A script reaches Notion through `notion_api` (standard library only) by naming
 an operation; it builds no request and never sleeps between requests. Scripts
-not yet moved still use the shared reader and writer (`auto_save_qa.api_get`,
-`translate_fulltext.notion`) and `notion_retry`; a moved script uses neither.
+not yet moved still use the shared writer `translate_fulltext.notion` and
+`notion_retry`, and read pages through `verify_sections.fetch_blocks`, which
+sends through the client; a moved script calls none of them.
 The token is read from `NOTION_TOKEN` at each send (missing: `RuntimeError`
-naming it); the API version is `notion_api.VERSION`, `2022-06-28`.
+naming it), and by `token()`, which a script calls to end before its first
+page; the API version is `notion_api.VERSION`, `2022-06-28`.
 
 | Operation | Sent again after a server error or a lost answer |
 |---|---|
@@ -268,7 +270,8 @@ naming it); the API version is `notion_api.VERSION`, `2022-06-28`.
 - **The retry rule.** A rate limit (429) is always sent again, after the
   server's `Retry-After` (doubling when it states none, or no finite number of
   at least 0). A 5xx, a dropped connection or a timeout (an error answer's body
-  lost while read included) is sent again for an operation marked yes;
+  lost while read included), or an answer whose body is not JSON, is sent
+  again for an operation marked yes;
   for one marked no it raises `OutcomeUnknown`: the write may have applied, and
   it is never sent again. Any other status raises `Refused` at once.
 - **An archive sent again.** Notion refuses an archive or delete of what is
@@ -287,7 +290,9 @@ naming it); the API version is `notion_api.VERSION`, `2022-06-28`.
   answered an error status, either at once or to all 6 sends; it carries
   `status`, Notion's `code` and `message`, and reads
   `METHOD path -> HTTP status code: message`. `NoResponse`: the last of the 6
-  sends got no answer. A failed `append` carries `landed`, the children created
+  sends got no answer, or one whose body is not JSON. `OutcomeUnknown`: a write not sent again; its
+  `__cause__` is the failure that hid the outcome, a `Refused` holding the 5xx
+  or a `NoResponse`. A failed `append` carries `landed`, the children created
   before the failure, also at the end of its text.
 - **A query takes a required sort.** `sorts` is Notion's sort list, at least one
   (an empty one raises `ValueError`): read without one, a large database ends
@@ -345,7 +350,8 @@ again; the healer prints a removal without a completion.
 `tests/in_memory_page.py` holds `InMemoryPage`, a transport for `notion_api`
 that answers each request as Notion does, so the client's retry, paging,
 batching and spacing run for real above it. The `in_memory_page` fixture
-(`tests/conftest.py`) installs one and skips the client's waits:
+(`tests/conftest.py`) installs one, skips the client's waits and sets a
+stand-in `NOTION_TOKEN`:
 
 ```python
 def test_a_repair_drops_the_second_block(in_memory_page):
@@ -380,21 +386,39 @@ read such content.
 - It refuses as Notion does, with `Refused`: the limits above, a page
   updated through the blocks endpoint, a write to an archived block or page,
   an `after` that is not a child, an image whose upload was never sent
-  (`page.finish_upload(upload_id)` sends it), an unknown property; an unknown
+  (`page.finish_upload(upload_id)` sends it), an equation block without an
+  `expression` (``body.children[0].equation.expression should be defined,
+  instead was `undefined`.``; an empty one is taken), an inline equation
+  whose expression is empty (``...rich_text[0].equation.expression should be
+  populated, instead was `""`.``), an unknown property; an unknown
   id and the children of an archived page are 404 `object_not_found`. An
   unarchive raises `NotImplementedError`.
 - It takes an id with or without dashes, in a path and in a body, as Notion
   does, and answers it with dashes.
-- It writes what the probe uses: paragraphs, headings 1 to 3, bulleted and
-  numbered list items, quotes, toggles, callouts, code, equations, dividers
-  and images (uploaded or external) with child pages and databases; title,
-  rich text, URL, number, select and multi-select properties; a filter on a
-  created or edited time `on_or_after`, and sorts by those times. Any other
+- It writes paragraphs, headings 1 to 3, bulleted and numbered list items,
+  quotes, toggles, callouts, code, equations, dividers and images (uploaded
+  or external) with child pages and databases; title, rich text, URL, number,
+  select and multi-select properties; a filter on a created or edited time
+  `on_or_after` or on a URL property's `contains` (ignoring case), and sorts
+  by those times. Any other
   write, or a write to a held block or property of another kind, raises
   `NotImplementedError`: extend `InMemoryPage`, and keep
   `tests/test_notion_probe.py` green, which replays the probe on the page and
   compares each answer's shape (keys, kinds of values, list lengths) with the
   fixture, `tests/notion_probe.json`.
+- The fixture holds Notion's answers to the probe: `me`; a page created with
+  a child and read; an upload started; one append of a Q&A callout, a descent
+  record, a paragraph with a link and the uploaded image; reads of the page,
+  the callout and its toggle, and of one block; a paragraph's text and an
+  image's caption updated; two paragraphs appended after a child, one
+  archived, archived again (refused) and the other deleted; 101 dividers
+  appended to a toggle and read; a database with the six property types
+  above, a row created and updated; a query filtered on `last_edited_time`
+  `on_or_after` and sorted by it; a text of 2,001 characters, 101 spans and
+  an inline equation of 2,001 characters refused; an equation block of 1,001
+  characters taken; the page archived. The URL filter ignoring case and the
+  two equation refusals above were measured against Notion; they are not in
+  the fixture.
 - It cannot show what Notion does outside the fixture, the status codes and
   timing Notion really produces, or rate limiting across processes.
 

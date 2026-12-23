@@ -28,6 +28,10 @@ RICH = ("rich_text", "caption", "title")
 # The end of the place of a text content or an inline equation's expression.
 BOUNDED = re.compile(r"\.text\.content$|\.(%s)\[\d+\]\.equation\.expression$"
                      % "|".join(RICH))
+# The end of the place of an equation block's content in a request.
+EQUATION_BLOCK = re.compile(r"children\[\d+\]\.equation$")
+# The end of the place of an inline equation's content in a request.
+INLINE_EQUATION = re.compile(r"\.(%s)\[\d+\]\.equation$" % "|".join(RICH))
 # A property's value, by type, on a page that never set it.
 EMPTY_PROPERTY = {"title": [], "rich_text": [], "url": None, "number": None,
                   "select": None, "multi_select": []}
@@ -613,14 +617,25 @@ def _joinable(span):
 
 
 def _validate(request, value, where):
-    """Refuses, as Notion does, an array over `MAX_ARRAY` elements and a text
+    """Refuses, as Notion does, an array over `MAX_ARRAY` elements, a text
     content or an inline equation's expression over `MAX_TEXT` UTF-16 code
-    units."""
+    units, an equation block with no expression and an inline equation with
+    an empty one."""
     if isinstance(value, list):
         _bound(request, where, len(value), MAX_ARRAY)
         for n, item in enumerate(value):
             _validate(request, item, f"{where}[{n}]")
     elif isinstance(value, dict):
+        if EQUATION_BLOCK.search(where) and "expression" not in value:
+            raise notion_api.Refused(
+                request, 400, "validation_error",
+                f"body failed validation: {where}.expression should be "
+                f"defined, instead was `undefined`.")
+        if INLINE_EQUATION.search(where) and value.get("expression") == "":
+            raise notion_api.Refused(
+                request, 400, "validation_error",
+                f"body failed validation: {where}.expression should be "
+                f'populated, instead was `""`.')
         for key, item in value.items():
             _validate(request, item, f"{where}.{key}")
     elif isinstance(value, str) and BOUNDED.search(where):
@@ -652,6 +667,13 @@ def _listing(request, items, params):
 
 
 def _admits(where, page):
+    if "property" in where:
+        if set(where) != {"property", "url"} or set(where["url"]) != {
+                "contains"}:
+            raise NotImplementedError(
+                f"the in-memory page filters by no {where}")
+        return where["url"]["contains"].lower() in (
+            page["properties"][where["property"]]["url"] or "").lower()
     stamp = where.get("timestamp")
     if stamp not in ("created_time", "last_edited_time") or (
             set(where[stamp]) != {"on_or_after"}):

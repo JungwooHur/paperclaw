@@ -76,7 +76,23 @@ class NoResponse(NotionError):
 
 class OutcomeUnknown(NotionError):
     """A write that may or may not have applied: a server error, a dropped
-    connection or a timeout met a request that is not sent twice."""
+    connection or a timeout met a request that is not sent twice.
+
+    Its `__cause__` is that failure: a `Refused` holding the 5xx, or a
+    `NoResponse`.
+    """
+
+
+def token() -> str:
+    """The integration's token, read from `TOKEN_VAR`.
+
+    Raises:
+        RuntimeError: `TOKEN_VAR` is not set.
+    """
+    value = os.environ.get(TOKEN_VAR)
+    if not value:
+        raise RuntimeError(f"{TOKEN_VAR} is not set")
+    return value
 
 
 def headers(content_type: str) -> dict:
@@ -85,10 +101,7 @@ def headers(content_type: str) -> dict:
     Raises:
         RuntimeError: `TOKEN_VAR` is not set.
     """
-    token = os.environ.get(TOKEN_VAR)
-    if not token:
-        raise RuntimeError(f"{TOKEN_VAR} is not set")
-    return {"Authorization": f"Bearer {token}", "Notion-Version": VERSION,
+    return {"Authorization": f"Bearer {token()}", "Notion-Version": VERSION,
             "Content-Type": content_type}
 
 
@@ -101,7 +114,8 @@ class Http:
         Raises:
             RuntimeError: `TOKEN_VAR` is not set.
             Refused: Notion answered with an error status.
-            NoResponse: The connection dropped or timed out.
+            NoResponse: The connection dropped or timed out, or the answer's
+                body is not JSON.
         """
         req = urllib.request.Request(
             API + path, method=method,
@@ -110,7 +124,7 @@ class Http:
         try:
             try:
                 with urllib.request.urlopen(req, timeout=SEND_TIMEOUT) as resp:
-                    return json.load(resp)
+                    return _answer(resp, f"{method} {path}")
             except urllib.error.HTTPError as err:
                 refusal, text = err, err.read().decode("utf-8", "replace")
         except (urllib.error.URLError, http.client.HTTPException,
@@ -123,6 +137,19 @@ class Http:
             code, message = None, text[:500]
         raise Refused(f"{method} {path}", refusal.code, code, message,
                       _seconds(refusal.headers.get("Retry-After"))) from refusal
+
+
+def _answer(resp, request: str) -> dict:
+    """The JSON body of `resp`, a successful answer to `request`.
+
+    Raises:
+        NoResponse: The body is not JSON.
+    """
+    try:
+        return json.load(resp)
+    except ValueError as err:
+        raise NoResponse(f"{request}: no response: the answer is not JSON: "
+                         f"{err}") from err
 
 
 def _seconds(header: str | None) -> float | None:

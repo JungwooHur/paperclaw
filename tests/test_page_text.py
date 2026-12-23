@@ -6,6 +6,7 @@ lecture actually says and always current with the script — nothing to upload
 and nothing to go stale. Earlier Q&A callouts are left out: they are answers,
 not the lecture.
 """
+from in_memory_page import heading, para, text
 import page_text as pt
 
 
@@ -76,3 +77,24 @@ class TestWhatIsNotTheLecture:
     def test_an_ordinary_callout_is_kept(self):
         note = block("callout", "주의: 단위는 ms입니다", bid="n")
         assert "주의: 단위는 ms입니다" in pt.page_text([note], no_children)
+
+
+class TestTheCommand:
+
+    def test_it_prints_the_page_read_from_notion(self, in_memory_page,
+                                                 monkeypatch, capsys):
+        answer = {"type": "toggle", "toggle": {
+            "rich_text": [text("Q: 왜 그런가요?")],
+            "children": [para(text("이전 답변입니다."))]}}
+        qa = {"type": "callout", "callout": {"rich_text": [],
+                                             "children": [answer]}}
+        outer = {"type": "bulleted_list_item", "bulleted_list_item": {
+            "rich_text": [text("outer")],
+            "children": [{"type": "bulleted_list_item", "bulleted_list_item": {
+                "rich_text": [text("inner")]}}]}}
+        page = in_memory_page([heading("Conventions", 2), qa, outer,
+                               para(text("본문"))])
+        monkeypatch.setattr("sys.argv", ["page_text.py", "--page", page.page_id])
+        assert pt.main() == 0
+        assert capsys.readouterr().out == (
+            "## Conventions\n- outer\n  - inner\n본문\n")

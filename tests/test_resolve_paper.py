@@ -10,6 +10,9 @@ opens with, it has to stand next to the word 논문/paper, and it decides only
 when a single page owns it. Everything below is that boundary.
 """
 import auto_save_qa as aq
+import descent
+from in_memory_page import para, text
+import notion_api
 import resolve_paper
 
 
@@ -101,3 +104,92 @@ class TestOneDefinition:
         assert resolve_paper.aq.named_paper is aq.named_paper
         assert not hasattr(resolve_paper, "named_paper")
         assert not hasattr(resolve_paper, "title_acronym")
+
+
+def research_db(page, monkeypatch, *rows):
+    """The research DB holding a page per `(title, paper url)` row, named by
+    `NOTION_RESEARCH_DB`; returns the rows' ids."""
+    db = page.send("POST", "/databases", {
+        "parent": {"type": "page_id", "page_id": page.page_id},
+        "title": [text("Papers")],
+        "properties": {"Paper Pages": {"title": {}}, "Paper URL": {"url": {}}}})
+    monkeypatch.setenv("NOTION_RESEARCH_DB", db["id"])
+    return [notion_api.create_page({"database_id": db["id"]}, {
+        "Paper Pages": {"title": [text(title)]},
+        "Paper URL": {"url": url}})["id"] for title, url in rows]
+
+
+ROWS = (("ZQNK: Quivering Widgets For Imaginary Robots",
+         "https://arxiv.org/abs/2401.12345"),
+        ("Blimp Wrangling With Very Fast Widgets",
+         "https://arxiv.org/abs/2501.12345"))
+
+
+class TestReadingThePages:
+
+    def test_an_arxiv_id_finds_the_page_carrying_it(self, in_memory_page,
+                                                    monkeypatch):
+        ids = research_db(in_memory_page(), monkeypatch, *ROWS)
+        assert resolve_paper.resolve("2401.12345 3.2절이 무슨 뜻이야?") == (
+            "CONFIDENT", [{"how": "arxiv", "id": ids[0], "title": ROWS[0][0]}])
+
+    def test_a_page_link_finds_its_page(self, in_memory_page, monkeypatch):
+        ids = research_db(in_memory_page(), monkeypatch, *ROWS)
+        link = "https://www.notion.so/Blimp-" + ids[1].replace("-", "")
+        assert resolve_paper.resolve(f"{link} 여기 3.2절 질문") == (
+            "CONFIDENT", [{"how": "url", "id": ids[1].replace("-", ""),
+                           "title": ROWS[1][0]}])
+
+    def test_a_page_body_is_read_to_its_end(self, in_memory_page):
+        page = in_memory_page([para(text(f"Paragraph {n}."))
+                               for n in range(1, 151)])
+        assert resolve_paper.fetch_page_plaintext(page.page_id) == " ".join(
+            f"paragraph {n}." for n in range(1, 151))
+
+    def test_the_depth_of_the_resolved_page_follows_it(
+            self, in_memory_page, monkeypatch, capsys):
+        ids = research_db(in_memory_page(), monkeypatch, *ROWS)
+        notion_api.append(ids[0], descent.render_blocks({
+            "version": 1, "current": "n1", "nodes": [
+                {"id": "n0", "parent": None, "status": "passed",
+                 "thesis": "이 층의 한 문장", "restatement": "제 말로 쓴 문장."},
+                {"id": "n1", "parent": "n0", "status": "frontier",
+                 "axis": "mechanism", "label": "그게 실제로 어떻게 되나"}]}))
+        monkeypatch.setattr("sys.argv", [
+            "resolve_paper.py", "--text", "2401.12345 3.2절이 무슨 뜻이야?"])
+        resolve_paper.main()
+        assert capsys.readouterr().out.splitlines() == [
+            f"CONFIDENT\t{ids[0]}\t{ROWS[0][0]}\tarxiv",
+            "DEPTH\tpassed=1\topen=1\tcurrent=n1",
+            "  ✓ 이 층의 한 문장",
+            "  · mechanism — 그게 실제로 어떻게 되나"]
+
+    def test_a_pasted_passage_finds_the_page_carrying_it(
+            self, in_memory_page, monkeypatch):
+        ids = research_db(in_memory_page(), monkeypatch, *ROWS)
+        passage = ("이 단락은 번역된 본문의 한 대목을 흉내 낸 예시로, 독자가 질문과 "
+                   "함께 그대로 붙여 넣는 길이의 문장들로 이루어져 있다. 두 번째 "
+                   "문장은 창 두 개가 본문과 겹치도록 길이를 채우는 역할을 하며, "
+                   "세 번째 문장도 같은 목적으로 덧붙인 지어낸 문장이다.")
+        notion_api.append(ids[1], [para(text("앞 문단.")), para(text(passage))])
+        verdict, found = resolve_paper.resolve(f"Blimp 쪽 구절: {passage}")
+        assert (verdict, found[0]["how"], found[0]["id"]) == (
+            "CONFIDENT", "body", ids[1])
+
+    def test_a_shared_name_goes_to_the_page_carrying_the_paper(
+            self, in_memory_page, monkeypatch):
+        monkeypatch.setattr(aq, "_TEXT_CACHE", {})
+        ids = research_db(in_memory_page(), monkeypatch,
+                          ("ZQNK: Quivering Widgets For Imaginary Robots", None),
+                          ("ZQNK: A Different Paper Entirely", None))
+        notion_api.append(ids[1], [para(text("번역된 본문입니다. " * 150))] * 2)
+        verdict, found = resolve_paper.resolve("ZQNK논문에서 3.2절이 무슨 뜻이야?")
+        assert (verdict, found[0]["how"], found[0]["id"]) == (
+            "CONFIDENT", "name", ids[1])
+
+    def test_every_paper_of_a_long_research_db_is_loaded(
+            self, in_memory_page, monkeypatch):
+        research_db(in_memory_page(), monkeypatch,
+                    *[(f"Invented Paper Number {n}", None) for n in range(150)])
+        assert [p["title"] for p in aq.load_paper_pages()] == [
+            f"Invented Paper Number {n}" for n in range(150)]

@@ -28,111 +28,10 @@ Env: NOTION_TOKEN, NOTION_RESEARCH_DB
 Usage: python3 auto_fix_qa.py [--page PAGE_ID] [--dry-run]
 """
 from __future__ import annotations
-import argparse, json, os, re, sys, time, urllib.request, urllib.error
-import http.client
+import argparse, json, os, re, sys
 import traceback
 
-import notion_retry
-
-API = "https://api.notion.com/v1"
-# Notion occasionally stops responding mid-request (observed: 502s followed by
-# a TCP-ESTABLISHED connection that hangs indefinitely on read). Without an
-# explicit timeout, systemd runs of this healer can block the whole qa-heal
-# service — including the downstream auto_save_qa.py ExecStart — for hours,
-# causing Q&A callouts to silently not get saved. 30s per request is plenty
-# for any well-behaved Notion call.
-HTTP_TIMEOUT = 30
-
-
-def headers() -> dict:
-    tok = os.environ.get("NOTION_TOKEN")
-    if not tok:
-        sys.exit("NOTION_TOKEN not set")
-    return {
-        "Authorization": f"Bearer {tok}",
-        "Notion-Version": "2022-06-28",
-        "Content-Type": "application/json",
-    }
-
-
-# The one POST here that changes nothing. Every other POST creates something.
-_QUERY_PATH = re.compile(r"/databases/[^/?]+/query")
-
-
-def _send(req: urllib.request.Request, write: bool,
-          attempts: int = notion_retry.MAX_RETRIES) -> bytes:
-    """Opens a Notion request, retrying what `notion_retry` says is worth it.
-
-    These helpers had no retry while every other script's did, so a single 429
-    on a read crashed the healer and ended that cycle's Q&A heal for every page
-    after it.
-
-    Args:
-        req: The request. A retry sends it again unchanged.
-        write: True when the request changes the page. Then only a 429 is
-            retried: a 5xx can arrive after the write applied, and the insert
-            of a rebuilt callout sent twice would leave two copies.
-        attempts: Sends allowed in all, the first included.
-
-    Returns:
-        The response body.
-
-    Raises:
-        urllib.error.HTTPError: The last failure, once it is not worth retrying
-            or the attempts are spent.
-    """
-    for attempt in range(1, attempts + 1):
-        try:
-            return urllib.request.urlopen(req, timeout=HTTP_TIMEOUT).read()
-        except urllib.error.HTTPError as err:
-            if not notion_retry.should_retry(err, attempt, attempts,
-                                             write=write):
-                raise
-            time.sleep(notion_retry.retry_delay(err, attempt))
-    raise RuntimeError("unreachable")  # The loop either returns or raises.
-
-
-def api_get(path: str) -> dict:
-    req = urllib.request.Request(API + path, headers=headers())
-    return json.loads(_send(req, write=False))
-
-
-def api_post(path: str, body: dict, *,
-             attempts: int = notion_retry.MAX_RETRIES) -> dict:
-    """POSTs to Notion; `attempts` caps the sends (1: the caller retries)."""
-    req = urllib.request.Request(
-        API + path, method="POST",
-        data=json.dumps(body).encode(), headers=headers(),
-    )
-    return json.loads(_send(req, write=not _QUERY_PATH.fullmatch(path),
-                            attempts=attempts))
-
-
-def api_patch(path: str, body: dict) -> dict:
-    req = urllib.request.Request(
-        API + path, method="PATCH",
-        data=json.dumps(body).encode(), headers=headers(),
-    )
-    return json.loads(_send(req, write=True))
-
-
-def api_delete(block_id: str) -> None:
-    req = urllib.request.Request(
-        f"{API}/blocks/{block_id}", method="DELETE", headers=headers()
-    )
-    _send(req, write=True)
-
-
-def fetch_children(pid: str) -> list[dict]:
-    cur, out = None, []
-    while True:
-        path = f"/blocks/{pid}/children?page_size=100"
-        if cur: path += f"&start_cursor={cur}"
-        d = api_get(path)
-        out.extend(d["results"])
-        if d.get("has_more"): cur = d["next_cursor"]
-        else: break
-    return out
+import notion_api
 
 
 def block_text(b: dict) -> str:
@@ -168,7 +67,8 @@ def strip_block(b: dict) -> dict:
 def clone_with_children(b: dict) -> dict:
     c = strip_block(b)
     if b.get("has_children"):
-        c[b["type"]]["children"] = [clone_with_children(k) for k in fetch_children(b["id"])]
+        c[b["type"]]["children"] = [
+            clone_with_children(k) for k in notion_api.children(b["id"])]
     return c
 
 
@@ -186,7 +86,7 @@ def _well_formed_toggle(b: dict, is_top_level: bool) -> dict | None:
     # Must have exactly a toggle as the single child
     if not b.get("has_children"):
         return None
-    kids = fetch_children(b["id"])
+    kids = notion_api.children(b["id"])
     if len(kids) < 1 or kids[0]["type"] != "toggle":
         return None
     return kids[0]
@@ -209,14 +109,14 @@ def find_qa_callouts(page_id: str) -> list[tuple[dict, str, str | None]]:
     out: list[tuple[dict, str, str | None]] = []
 
     def walk(pid: str, top_ancestor: str | None):
-        for b in fetch_children(pid):
+        for b in notion_api.children(pid):
             # the outermost block under the page IS its own top-level ancestor
             self_top = top_ancestor if top_ancestor is not None else b["id"]
             if b["type"] == "callout":
                 text = block_text(b)
                 first_kid_type = None
                 if b.get("has_children"):
-                    first = fetch_children(b["id"])
+                    first = notion_api.children(b["id"])
                     if first:
                         first_kid_type = first[0]["type"]
                 if (text.strip().startswith(("Q:", "Q ", "질문"))
@@ -231,12 +131,14 @@ def find_qa_callouts(page_id: str) -> list[tuple[dict, str, str | None]]:
 def _question_and_answer_blocks(callout: dict) -> tuple[str, list[dict]]:
     """Return (question_text, answer blocks as Notion gave them), any layout."""
     co_text = block_text(callout)
-    kids = fetch_children(callout["id"]) if callout.get("has_children") else []
+    kids = (notion_api.children(callout["id"]) if callout.get("has_children")
+            else [])
 
     if kids and kids[0]["type"] == "toggle":
         toggle = kids[0]
         question = block_text(toggle).strip()
-        ans_kids = fetch_children(toggle["id"]) if toggle.get("has_children") else []
+        ans_kids = (notion_api.children(toggle["id"])
+                    if toggle.get("has_children") else [])
         return question, ans_kids
 
     # Legacy: question in callout rich_text, answers are direct children
@@ -248,10 +150,6 @@ def extract_question_and_answer(callout: dict) -> tuple[str, list[dict]]:
     question, kids = _question_and_answer_blocks(callout)
     return question, [clone_with_children(k) for k in kids]
 
-
-# What Notion failing raises: an HTTP error, a timeout or a dropped connection
-# (all OSError), or a reply cut off mid-read. Anything else is a bug here.
-_NOTION_ERRORS = (OSError, http.client.HTTPException)
 
 # Block types whose content the API does not show, so two of them can hold
 # different things and still read the same.
@@ -270,7 +168,7 @@ def _content(blocks: list[dict]) -> list | None:
         t = b["type"]
         if t in _OPAQUE_TYPES:
             return None
-        kids = (_content(fetch_children(b["id"])) if b.get("has_children")
+        kids = (_content(notion_api.children(b["id"])) if b.get("has_children")
                 else [])
         if kids is None:
             return None
@@ -307,11 +205,11 @@ def _has_landed_copy(question: str, answer: list[dict],
         if mine is None:
             return False
         for toggle in same:
-            kids = (fetch_children(toggle["id"]) if toggle.get("has_children")
-                    else [])
+            kids = (notion_api.children(toggle["id"])
+                    if toggle.get("has_children") else [])
             if _content(kids) == mine:
                 return True
-    except _NOTION_ERRORS as e:
+    except notion_api.NotionError as e:
         print(f"    cannot compare with a copy: {type(e).__name__} {e}",
               file=sys.stderr)
     return False
@@ -485,43 +383,18 @@ def query_recent_paper_pages(hours: float) -> list[str]:
         sys.exit("NOTION_RESEARCH_DB not set")
     since = (datetime.datetime.now(datetime.timezone.utc)
              - datetime.timedelta(hours=hours)).replace(microsecond=0).isoformat()
-    out: list[str] = []
-    cur = None
-    while True:
-        body: dict = {
-            "page_size": 100,
-            "filter": {"timestamp": "last_edited_time",
-                       "last_edited_time": {"on_or_after": since}},
-            "sorts": [{"timestamp": "last_edited_time", "direction": "descending"}],
-        }
-        if cur: body["start_cursor"] = cur
-        d = api_post(f"/databases/{db}/query", body)
-        out.extend(p["id"] for p in d["results"])
-        if d.get("has_more"): cur = d["next_cursor"]
-        else: break
-    return out
+    return [p["id"] for p in notion_api.query(
+        db, [{"timestamp": "last_edited_time", "direction": "descending"}],
+        {"timestamp": "last_edited_time",
+         "last_edited_time": {"on_or_after": since}})]
 
 
 def query_paper_pages() -> list[str]:
     db = os.environ.get("NOTION_RESEARCH_DB")
     if not db:
         sys.exit("NOTION_RESEARCH_DB not set")
-    out: list[str] = []
-    cur = None
-    # Notion's unsorted DB query drops pages when the DB is large enough to paginate;
-    # passing an explicit sort forces stable ordering so every page is returned.
-    # Without this, pages can be silently missing from the scan (verified empirically).
-    while True:
-        body: dict = {
-            "page_size": 100,
-            "sorts": [{"timestamp": "created_time", "direction": "ascending"}],
-        }
-        if cur: body["start_cursor"] = cur
-        d = api_post(f"/databases/{db}/query", body)
-        out.extend(p["id"] for p in d["results"])
-        if d.get("has_more"): cur = d["next_cursor"]
-        else: break
-    return out
+    return [p["id"] for p in notion_api.query(
+        db, [{"timestamp": "created_time", "direction": "ascending"}])]
 
 
 def heal_page(page_id: str, dry_run: bool = False) -> int:
@@ -538,7 +411,7 @@ def heal_page(page_id: str, dry_run: bool = False) -> int:
     if not broken:
         return 0
 
-    page_children = fetch_children(page_id)
+    page_children = notion_api.children(page_id)
     fixed = 0
     for co, parent_id, top_ancestor in broken:
         q, answer = _question_and_answer_blocks(co)
@@ -550,11 +423,11 @@ def heal_page(page_id: str, dry_run: bool = False) -> int:
                   file=sys.stderr)
             if not dry_run:
                 try:
-                    api_delete(co["id"])
-                except urllib.error.HTTPError as e:
-                    print(f"    WARN delete old {co['id']}: {e.code}", file=sys.stderr)
+                    notion_api.delete_block(co["id"])
+                except notion_api.Refused as e:
+                    print(f"    WARN delete old {co['id']}: {e.status}", file=sys.stderr)
                     continue
-                page_children = fetch_children(page_id)
+                page_children = notion_api.children(page_id)
             fixed += 1
             continue
         ans = [clone_with_children(k) for k in answer]
@@ -593,38 +466,34 @@ def heal_page(page_id: str, dry_run: bool = False) -> int:
         if dry_run:
             fixed += 1
             continue
-        body: dict = {"children": [new_block]}
-        if after_id:
-            body["after"] = after_id
         try:
-            res = api_patch(f"/blocks/{page_id}/children", body)
-        except urllib.error.HTTPError as e:
-            err = e.read().decode(errors='ignore')[:300]
-            print(f"    ERR insert {e.code}: {err}", file=sys.stderr)
+            made = notion_api.append(page_id, [new_block], after=after_id)
+        except notion_api.NotionError as e:
+            if isinstance(e.__cause__, notion_api.NoResponse):
+                raise
+            print(f"    ERR insert: {e}", file=sys.stderr)
             continue
-        new_id = res["results"][0]["id"]
+        new_id = made[0]["id"]
         # verify top-level
-        time.sleep(0.3)
-        top_ids = {b["id"] for b in fetch_children(page_id)}
+        top_ids = {b["id"] for b in notion_api.children(page_id)}
         if new_id not in top_ids:
             print(f"    FAIL: replacement {new_id} not top-level, rolling back", file=sys.stderr)
-            try: api_delete(new_id)
+            try: notion_api.delete_block(new_id)
             except Exception: pass
             continue
         # Delete original
         try:
-            api_delete(co["id"])
-        except urllib.error.HTTPError as e:
-            print(f"    WARN delete old {co['id']}: {e.code}", file=sys.stderr)
+            notion_api.delete_block(co["id"])
+        except notion_api.Refused as e:
+            print(f"    WARN delete old {co['id']}: {e.status}", file=sys.stderr)
         fixed += 1
         # Re-fetch page children once so subsequent `after` lookups stay current
-        page_children = fetch_children(page_id)
-        time.sleep(0.3)
+        page_children = notion_api.children(page_id)
     return fixed
 
 
 # Pages in a row that may fail before the run stops. Every request already
-# retries through `notion_retry`, so pages that keep failing mean Notion is down
+# retries through `notion_api`, so pages that keep failing mean Notion is down
 # or refusing the token, and each page after them would fail the same way: a
 # sweep of the whole DB spent hours on timeouts and back-offs like that while
 # the rest of the qa-heal unit waited behind it.
@@ -641,6 +510,7 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
+    notion_api.token()
     if args.page:
         pages = [args.page]
     elif args.all or _full_sweep_due():
@@ -649,14 +519,12 @@ def main() -> int:
         pages = query_recent_paper_pages(args.since_hours)
     total_fixed = checked = failed = in_a_row = 0
     for p in pages:
-        # One page that keeps failing (a 429 past every retry, a timeout, a
-        # block this code cannot read) must not stop the scan of the rest. A
-        # missing token is a SystemExit, which this lets through.
+        # A page whose heal raises is counted as failed and the scan goes on.
         try:
             n = heal_page(p, dry_run=args.dry_run)
         except Exception as e:  # pylint: disable=broad-except
             print(f"{p}: error {type(e).__name__} {e}", file=sys.stderr)
-            if not isinstance(e, _NOTION_ERRORS):
+            if not isinstance(e, notion_api.NotionError):
                 traceback.print_exc(file=sys.stderr)
             failed += 1
             in_a_row += 1

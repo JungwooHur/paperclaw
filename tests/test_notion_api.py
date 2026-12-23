@@ -16,7 +16,7 @@ API = "https://api.notion.com/v1"
 
 
 class _Reply:
-    """A successful response with a JSON body."""
+    """A successful response: `body` as JSON, or as it is when it is bytes."""
 
     def __init__(self, body):
         self._body = body
@@ -28,6 +28,8 @@ class _Reply:
         return False
 
     def read(self):
+        if isinstance(self._body, bytes):
+            return self._body
         return json.dumps(self._body).encode()
 
 
@@ -48,7 +50,8 @@ class FakeUrlopen:
     """`urlopen` as `notion_api.Http` calls it: answers each send with the next
     scripted outcome and records it.
 
-    A dict is the JSON body of a success; an exception is raised as it is.
+    A dict is the JSON body of a success, bytes its body as it is; an
+    exception is raised as it is.
     """
 
     def __init__(self, outcomes):
@@ -270,6 +273,7 @@ TRANSIENT = {
     "timeout": lambda: TimeoutError("timed out"),
     "error body dropped": lambda: lost_body(ConnectionResetError("reset")),
     "error body timed out": lambda: lost_body(TimeoutError("timed out")),
+    "answer not JSON": lambda: b"<html>502 Bad Gateway</html>",
 }
 
 
@@ -300,6 +304,22 @@ class TestATransientFailure:
             NOT_RESENDABLE[op]()
         assert len(fake.sent) == 1
         assert not isinstance(err.value, notion_api.Refused)
+
+    def test_an_unknown_outcome_is_raised_from_the_server_error(self, notion):
+        notion(answer(502))
+        with pytest.raises(notion_api.OutcomeUnknown) as err:
+            notion_api.append("p1", [PARA])
+        assert isinstance(err.value.__cause__, notion_api.Refused)
+        assert err.value.__cause__.status == 502
+
+    @pytest.mark.parametrize(
+        "kind", [kind for kind in TRANSIENT if kind != "server error"])
+    def test_an_unknown_outcome_is_raised_from_the_lost_answer(
+            self, notion, kind):
+        notion(TRANSIENT[kind]())
+        with pytest.raises(notion_api.OutcomeUnknown) as err:
+            notion_api.append("p1", [PARA])
+        assert isinstance(err.value.__cause__, notion_api.NoResponse)
 
 
 class TestARefusal:

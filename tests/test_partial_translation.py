@@ -15,12 +15,16 @@ but only when everything on it is something the clear can judge.
 import json
 import sys
 import time
-import urllib.error
+
+import pytest
 
 import collect_papers as cp
 import extract_paper_figures as ef
 import extract_pdf_media as epm
+from in_memory_page import para, text, texts
 import link_references as lr
+import notion_api
+import translate_fulltext
 import verify_sections as vs
 
 
@@ -169,13 +173,29 @@ class TestWhatTheStatusSays:
         assert cp.status_for(IMAGES_ONLY) == ("UNPROCESSED", "EMPTY")
         assert cp.status_for([]) == ("UNPROCESSED", "EMPTY")
 
-    def test_a_page_that_cannot_be_read_counts_as_processed(self):
-        # Unknown must not read as empty: a transient error would otherwise send a
-        # finished paper back through translation and clear its page.
-        def fail(_):
-            raise urllib.error.URLError("timed out")
-        assert cp.read_blocks("page", fetch=fail) is None
-        assert cp.status_for(None)[0] == "PROCESSED"
+    @pytest.mark.parametrize("kind", ["dropped", "conflict"])
+    def test_a_page_that_cannot_be_read_counts_as_processed(
+            self, in_memory_page, kind):
+        page = in_memory_page([para(text("본문"))])
+        for _ in range(notion_api.MAX_SENDS):
+            page.fail_next(kind)
+        assert cp.read_blocks(page.page_id) is None
+        assert cp.status_for(None) == ("PROCESSED", "TRANSLATED")
+
+
+class TestClearingAPage:
+
+    def test_a_page_whose_blocks_cannot_be_read_is_refused_and_kept(
+            self, in_memory_page, monkeypatch):
+        page = in_memory_page([para(text("본문"))])
+        monkeypatch.setattr(translate_fulltext, "notion",
+                            lambda method, path, body=None: notion_api.page(
+                                path.rpartition("/")[2]))
+        page.fail_when("conflict", lambda method, path: path.startswith(
+            f"/blocks/{page.page_id}/children"))
+        rep = cp.clear_unprocessed(page.page_id)
+        assert rep["refused"].startswith("page unreadable")
+        assert texts(notion_api.children(page.page_id)) == ["본문"]
 
 
 def audit(monkeypatch, capsys, blocks):

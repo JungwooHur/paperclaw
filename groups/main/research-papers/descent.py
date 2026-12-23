@@ -29,6 +29,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import notion_api  # noqa: E402  (path set above)
 import reference_section  # noqa: E402  (path set above)
 
 # Bumped when the stored shape changes in a way a reader cannot ignore.
@@ -343,17 +344,32 @@ def _heading(text: str) -> dict:
     }
 
 
+# UTF-16 code units Notion takes in one text content.
+MAX_TEXT = 2000
+
+
+def _spans(text: str) -> list:
+    """`text` as text spans of at most `MAX_TEXT` UTF-16 code units each,
+    no character split between two."""
+    spans, start, units = [], 0, 0
+    for end, char in enumerate(text):
+        width = 2 if ord(char) > 0xFFFF else 1
+        if units + width > MAX_TEXT:
+            spans.append(text[start:end])
+            start, units = end, 0
+        units += width
+    spans.append(text[start:])
+    return [{'type': 'text', 'text': {'content': span}} for span in spans]
+
+
 def _state_block(state: dict) -> dict:
     return {
         'object': 'block',
         'type': 'code',
         'code': {
             'language': 'json',
-            'rich_text': [{
-                'type': 'text',
-                'text': {'content': json.dumps(state, ensure_ascii=False,
-                                               indent=1)},
-            }],
+            'rich_text': _spans(json.dumps(state, ensure_ascii=False,
+                                           indent=1)),
         },
     }
 
@@ -477,7 +493,8 @@ def render_blocks(state: dict) -> list:
 # tens of thousands of characters, so this floor only catches the empty case.
 MIN_BODY_CHARS = 1000
 
-_BATCH = 90
+# Children of a section read back: the first page of their listing.
+MAX_SECTION_CHILDREN = 100
 
 
 def write(page_id: str, state: dict, expect_title: str,
@@ -496,13 +513,8 @@ def write(page_id: str, state: dict, expect_title: str,
         A report carrying what was replaced and written, or the reason the
         write was refused.
     """
-    import time
-
-    import translate_fulltext
-    import verify_sections
-
     report = {'page': page_id, 'archived': 0, 'written': 0}
-    page = translate_fulltext.notion('GET', '/pages/%s' % page_id)
+    page = notion_api.page(page_id)
     title = ''
     for prop in (page.get('properties') or {}).values():
         if prop.get('type') == 'title':
@@ -515,7 +527,7 @@ def write(page_id: str, state: dict, expect_title: str,
         report['refused'] = 'page title does not carry %r' % expect_title
         return report
 
-    blocks = verify_sections.fetch_blocks(page_id)
+    blocks = notion_api.children(page_id)
     body = reference_section.body_blocks(blocks)
     chars = sum(len(_text_of(b)) for b in body if b.get('type') != 'image')
     if chars < MIN_BODY_CHARS:
@@ -532,10 +544,9 @@ def write(page_id: str, state: dict, expect_title: str,
         for block in doomed:
             if block.get('type') == 'toggle':
                 block = dict(block)
-                kids = translate_fulltext.notion(
-                    'GET', '/blocks/%s/children' % block['id'])
                 block['toggle'] = dict(block['toggle'])
-                block['toggle']['children'] = kids.get('results', [])
+                block['toggle']['children'] = notion_api.children(
+                    block['id'])[:MAX_SECTION_CHILDREN]
             attached.append(block)
         state, missing = absorb(state, attached)
         if missing:
@@ -546,14 +557,9 @@ def write(page_id: str, state: dict, expect_title: str,
     if not apply:
         return report
 
+    notion_api.append(page_id, new_blocks)
     for block in doomed:
-        translate_fulltext.notion('PATCH', '/blocks/%s' % block['id'],
-                                  {'archived': True})
-        time.sleep(0.2)
-    for i in range(0, len(new_blocks), _BATCH):
-        translate_fulltext.notion('PATCH', '/blocks/%s/children' % page_id,
-                                  {'children': new_blocks[i:i + _BATCH]})
-        time.sleep(0.4)
+        notion_api.archive_block(block['id'])
     return report
 
 
@@ -569,10 +575,8 @@ def main() -> int:
     parser.add_argument('--dry-run', action='store_true')
     args = parser.parse_args()
 
-    import verify_sections  # Imported here: it reaches the network on import.
-
     if args.state:
-        state = parse_state(verify_sections.fetch_blocks(args.page))
+        state = parse_state(notion_api.children(args.page))
         print(json.dumps(state, ensure_ascii=False, indent=1)
               if state else 'null')
         return 0
