@@ -59,3 +59,20 @@ class TestTheHealerLeavesItAlone:
                             lambda *a, **k: (_ for _ in ()).throw(RuntimeError("stop")))
         hp.heal([row.page_id], apply=False)
         assert ran == ["strip_furniture"]
+
+
+class TestTheCommand:
+
+    def test_it_reads_the_page_and_names_its_kind(self, in_memory_page,
+                                                  monkeypatch, capsys):
+        row = in_memory_page(properties=page("Learn")["properties"])
+        monkeypatch.setattr("sys.argv", ["page_kind.py", "--page", row.page_id])
+        assert page_kind.main() == 0
+        assert capsys.readouterr().out == "lecture\n"
+
+    def test_a_paper_is_named_a_paper(self, in_memory_page, monkeypatch,
+                                      capsys):
+        row = in_memory_page(properties=page("Nature")["properties"])
+        monkeypatch.setattr("sys.argv", ["page_kind.py", "--page", row.page_id])
+        assert page_kind.main() == 0
+        assert capsys.readouterr().out == "paper\n"

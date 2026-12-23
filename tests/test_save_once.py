@@ -9,11 +9,21 @@ Two layers: reads retry the way every other script's reads do, and a question
 that is already on the page is not written again, so a caller that retries for
 any reason cannot duplicate it.
 """
-import io
-import json
-import urllib.error
+import itertools
 
+import pytest
+
+from in_memory_page import heading, para, plain, text, texts
+import notion_api
 import save_qa_callout as sq
+
+QUESTION = "Q: 왜 이렇게 설계했나요?"
+TITLE = {"Paper Pages": {"id": "title", "type": "title", "title": [
+    {"type": "text", "text": {"content": "An Invented Paper", "link": None},
+     "plain_text": "An Invented Paper", "href": None}]}}
+SECTIONS = [heading("1. Introduction"), para(text("a")),
+            heading("2. Method"), para(text("b")),
+            heading("3. Results"), para(text("c"))]
 
 
 class TestAQuestionAlreadyOnThePage:
@@ -31,43 +41,60 @@ class TestAQuestionAlreadyOnThePage:
         assert not sq.already_saved([], "Q: 왜 이렇게 설계했나요?")
 
 
-class _Reply:
-    def __init__(self, body):
-        self._body = body
+def save(page_id, monkeypatch, *extra):
+    """Runs the writer on `page_id` with `QUESTION` and a one-line answer."""
+    monkeypatch.setattr("sys.argv", [
+        "save_qa_callout.py", "--page", page_id, "--expect-title", "invented",
+        "--question", QUESTION, "--answer", "답변 문단입니다.", *extra])
+    sq.main()
 
-    def read(self):
-        return json.dumps(self._body).encode()
+
+def questions(page_id):
+    """The question of each callout at the top of the page, in order."""
+    return [plain(notion_api.children(b["id"])[0])
+            for b in notion_api.children(page_id) if b["type"] == "callout"]
 
 
-class TestReadsRetry:
+def nth_read_of(block_id, n):
+    """A `fail_when` matcher accepting the `n`-th read of `block_id`'s
+    children it sees, 1 the first."""
+    seen = itertools.count(1)
+    return lambda method, path: method == "GET" and path.startswith(
+        f"/blocks/{block_id}/children") and next(seen) == n
 
-    def test_a_rate_limit_is_retried(self, monkeypatch):
-        calls = []
 
-        def urlopen(req, timeout=None):
-            calls.append(req)
-            if len(calls) == 1:
-                raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests",
-                                             {"Retry-After": "0"}, io.BytesIO(b""))
-            return _Reply({"results": [], "has_more": False})
+class TestSavingOnThePage:
 
-        monkeypatch.setenv("NOTION_TOKEN", "test")
-        monkeypatch.setattr(sq.urllib.request, "urlopen", urlopen)
-        monkeypatch.setattr(sq.time, "sleep", lambda s: None)
-        assert sq.api_get("/blocks/x/children") == {"results": [], "has_more": False}
-        assert len(calls) == 2
+    def test_the_callout_closes_the_section_it_is_about(self, in_memory_page,
+                                                        monkeypatch):
+        page = in_memory_page(SECTIONS, properties=TITLE)
+        save(page.page_id, monkeypatch, "--section", "2")
+        assert texts(notion_api.children(page.page_id)) == [
+            "1. Introduction", "a", "2. Method", "b", "", "3. Results", "c"]
+        assert questions(page.page_id) == [QUESTION]
 
-    def test_a_missing_page_is_not(self, monkeypatch):
-        def urlopen(req, timeout=None):
-            raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {},
-                                         io.BytesIO(b""))
+    def test_an_insert_lost_after_it_landed_is_not_written_again(
+            self, in_memory_page, monkeypatch):
+        page = in_memory_page(SECTIONS, properties=TITLE)
+        page.fail_next_append("dropped", applied=True)
+        with pytest.raises(SystemExit) as failed:
+            save(page.page_id, monkeypatch)
+        assert failed.value.code not in (None, 0)
+        save(page.page_id, monkeypatch)
+        assert questions(page.page_id) == [QUESTION]
 
-        monkeypatch.setenv("NOTION_TOKEN", "test")
-        monkeypatch.setattr(sq.urllib.request, "urlopen", urlopen)
-        monkeypatch.setattr(sq.time, "sleep", lambda s: None)
-        try:
-            sq.api_get("/blocks/x/children")
-        except urllib.error.HTTPError as err:
-            assert err.code == 404
-        else:
-            raise AssertionError("a 404 must surface, not be retried away")
+    def test_a_rate_limit_on_the_read_back_does_not_fail_the_save(
+            self, in_memory_page, monkeypatch, capsys):
+        page = in_memory_page(SECTIONS, properties=TITLE)
+        page.fail_when("rate_limit", nth_read_of(page.page_id, 2))
+        save(page.page_id, monkeypatch)
+        assert "OK: top-level callout" in capsys.readouterr().out
+        assert questions(page.page_id) == [QUESTION]
+
+    def test_a_missing_page_is_refused_and_nothing_written(
+            self, in_memory_page, monkeypatch):
+        page = in_memory_page(SECTIONS, properties=TITLE)
+        with pytest.raises(notion_api.Refused) as refused:
+            save("0000000000000000000000000000dead", monkeypatch)
+        assert refused.value.status == 404
+        assert questions(page.page_id) == []

@@ -354,6 +354,30 @@ class TestPagesAndDatabases:
             sorts=[{"timestamp": "created_time", "direction": "ascending"}])
         assert rows == []
 
+    def test_a_query_filter_on_a_url_keeps_the_pages_containing_it(
+            self, in_memory_page):
+        page = in_memory_page()
+        db = self.database(page)
+        for name, url in (("a", "https://a.test/1"), ("b", "https://b.test/2"),
+                          ("c", None)):
+            notion_api.create_page({"database_id": db["id"]}, {
+                "Name": {"title": [text(name)]}, "URL": {"url": url}})
+        rows = notion_api.query(
+            db["id"], filter={"property": "URL", "url": {"contains": "b.test"}},
+            sorts=[{"timestamp": "created_time", "direction": "ascending"}])
+        assert [plain_title(r) for r in rows] == ["b"]
+
+    def test_a_query_filter_on_a_url_ignores_case(self, in_memory_page):
+        page = in_memory_page()
+        db = self.database(page)
+        for name, url in (("a", "https://A.test/1"), ("b", "https://b.test/2")):
+            notion_api.create_page({"database_id": db["id"]}, {
+                "Name": {"title": [text(name)]}, "URL": {"url": url}})
+        rows = notion_api.query(
+            db["id"], filter={"property": "URL", "url": {"contains": "a.TEST"}},
+            sorts=[{"timestamp": "created_time", "direction": "ascending"}])
+        assert [plain_title(r) for r in rows] == ["a"]
+
     def test_an_updated_property_reads_back(self, in_memory_page):
         page = in_memory_page()
         db = self.database(page)
@@ -512,6 +536,34 @@ class TestRefusingWhatNotionRefuses:
             "body failed validation: "
             f"body.children[0].paragraph.rich_text[0].{place}.length "
             "should be ≤ `2000`, instead was `2002`.")
+
+    def test_an_equation_block_without_its_expression(self, in_memory_page):
+        page = in_memory_page()
+        with pytest.raises(notion_api.Refused) as err:
+            notion_api.append(page.page_id, [
+                para(text("x")), {"type": "equation", "equation": {}}])
+        assert (err.value.status, err.value.code) == (400, "validation_error")
+        assert err.value.message == (
+            "body failed validation: body.children[1].equation.expression "
+            "should be defined, instead was `undefined`.")
+        assert notion_api.children(page.page_id) == []
+
+    def test_an_equation_block_with_an_empty_expression_is_taken(
+            self, in_memory_page):
+        page = in_memory_page()
+        made, = notion_api.append(page.page_id, [
+            {"type": "equation", "equation": {"expression": ""}}])
+        assert notion_api.block(made["id"])["equation"] == {"expression": ""}
+
+    def test_an_inline_equation_with_an_empty_expression(self, in_memory_page):
+        page = in_memory_page()
+        with pytest.raises(notion_api.Refused) as err:
+            notion_api.append(page.page_id, [para(inline(""))])
+        assert err.value.message == (
+            "body failed validation: "
+            "body.children[0].paragraph.rich_text[0].equation.expression "
+            'should be populated, instead was `""`.')
+        assert notion_api.children(page.page_id) == []
 
     def test_writes_at_the_limits_are_taken(self, in_memory_page):
         page = in_memory_page()

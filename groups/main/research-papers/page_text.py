@@ -13,6 +13,8 @@ the lecture.
 import argparse
 import sys
 
+import notion_api
+
 # Lists and toggles nest; deeper than this is never script content.
 MAX_DEPTH = 4
 
@@ -79,18 +81,12 @@ def page_text(blocks, children) -> str:
     return "\n".join(out) + "\n"
 
 
-def _children(block_id):
-    import verify_sections as vs
-    return vs.fetch_blocks(block_id)
-
-
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--page", required=True)
     ap.add_argument("--out", help="write here instead of stdout")
     a = ap.parse_args()
-    import verify_sections as vs
-    text = page_text(vs.fetch_blocks(a.page), _children)
+    text = page_text(notion_api.children(a.page), notion_api.children)
     if a.out:
         with open(a.out, "w", encoding="utf-8") as fh:
             fh.write(text)

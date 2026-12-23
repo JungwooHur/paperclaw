@@ -29,69 +29,21 @@ The answer file is split into paragraphs on blank lines and chunked to <=2000
 chars per paragraph rich_text block.
 """
 from __future__ import annotations
-import argparse, json, os, re, sys, time, urllib.request, urllib.error
+import argparse, re, sys
 
-import notion_retry
+import notion_api
 import question_shape
 from wrap_math import wrap_math_text  # Prevent: auto-wrap bare LaTeX -> equations
 
-API = "https://api.notion.com/v1"
-
-
-def headers() -> dict:
-    tok = os.environ.get("NOTION_TOKEN")
-    if not tok:
-        sys.exit("NOTION_TOKEN not set")
-    return {
-        "Authorization": f"Bearer {tok}",
-        "Notion-Version": "2022-06-28",
-        "Content-Type": "application/json",
-    }
-
-
-def _read(req) -> bytes:
-    """Open a request that changes nothing, retrying what is worth retrying.
-
-    Reads only. The insert is NOT retried here: a 5xx can arrive after Notion
-    applied the write, and repeating it would be the duplicate this avoids.
-    """
-    for attempt in range(1, notion_retry.MAX_RETRIES + 1):
-        try:
-            return urllib.request.urlopen(req, timeout=30).read()
-        except urllib.error.HTTPError as err:
-            if not notion_retry.should_retry(err, attempt):
-                raise
-            time.sleep(notion_retry.retry_delay(err, attempt))
-    raise RuntimeError("unreachable")          # the loop either returns or raises
-
-
-def api_get(path: str) -> dict:
-    return json.loads(_read(urllib.request.Request(API + path, headers=headers())))
-
-
-def api_patch(path: str, body: dict) -> dict:
-    req = urllib.request.Request(
-        API + path, method="PATCH",
-        data=json.dumps(body).encode(), headers=headers(),
-    )
-    try:
-        return json.loads(urllib.request.urlopen(req).read())
-    except urllib.error.HTTPError as e:
-        sys.exit(f"PATCH {path} failed {e.code}: {e.read().decode(errors='ignore')[:500]}")
-
-
-def api_delete(block_id: str) -> None:
-    req = urllib.request.Request(
-        f"{API}/blocks/{block_id}", method="DELETE", headers=headers()
-    )
-    _read(req)
+# Children of a callout searched for its question toggle.
+QUESTION_SEARCH = 10
 
 
 def fetch_page_identity(page_id: str) -> tuple[str, str]:
     """Return (title, urls) for a page. `title` is the title-type property's
     plain text; `urls` concatenates any url-type property values (e.g. the
     arxiv 'Paper URL'). Used to verify --page is the paper we think it is."""
-    d = api_get(f"/pages/{page_id}")
+    d = notion_api.page(page_id)
     props = d.get("properties", {})
     title, urls = "", []
     for v in props.values():
@@ -100,21 +52,6 @@ def fetch_page_identity(page_id: str) -> tuple[str, str]:
         elif v.get("type") == "url" and v.get("url"):
             urls.append(v["url"])
     return title, " ".join(urls)
-
-
-def fetch_top_children(page_id: str) -> list[dict]:
-    cur, out = None, []
-    while True:
-        path = f"/blocks/{page_id}/children?page_size=100"
-        if cur:
-            path += f"&start_cursor={cur}"
-        d = api_get(path)
-        out.extend(d["results"])
-        if d.get("has_more"):
-            cur = d["next_cursor"]
-        else:
-            break
-    return out
 
 
 def block_text(b: dict) -> str:
@@ -161,7 +98,7 @@ def callout_questions(top: list[dict]) -> list[str]:
     for b in top:
         if b.get("type") != "callout" or not b.get("has_children"):
             continue
-        for child in api_get(f"/blocks/{b['id']}/children?page_size=10")["results"]:
+        for child in notion_api.children(b["id"])[:QUESTION_SEARCH]:
             if child.get("type") == "toggle":
                 out.append(block_text(child))
                 break
@@ -713,7 +650,7 @@ def main() -> None:
         )
     print(f"page identity OK: {page_title[:80]!r}", file=sys.stderr)
 
-    top = fetch_top_children(args.page)
+    top = notion_api.children(args.page)
     after_id = None
     if args.section:
         after_id = find_after_for_section(top, args.section)
@@ -726,20 +663,19 @@ def main() -> None:
     if already_saved(callout_questions(top), args.question):
         print("OK: already saved — this question is on the page; nothing written")
         return
-    body: dict = {"children": [build_callout(args.question, answer_md)]}
-    if after_id:
-        body["after"] = after_id
-
-    res = api_patch(f"/blocks/{args.page}/children", body)
-    new_id = res["results"][0]["id"]
+    try:
+        made = notion_api.append(
+            args.page, [build_callout(args.question, answer_md)], after=after_id)
+    except notion_api.NotionError as e:
+        sys.exit(f"PATCH /blocks/{args.page}/children failed: {e}")
+    new_id = made[0]["id"]
     print(f"inserted callout id={new_id}", file=sys.stderr)
 
     # MANDATORY verification: new block must be a direct child of the page.
-    time.sleep(0.4)
-    top_after = fetch_top_children(args.page)
+    top_after = notion_api.children(args.page)
     if new_id not in {b["id"] for b in top_after}:
         try:
-            api_delete(new_id)
+            notion_api.delete_block(new_id)
             print(f"ROLLED BACK nested insert {new_id}", file=sys.stderr)
         except Exception:
             pass

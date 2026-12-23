@@ -25,9 +25,8 @@ Env: NOTION_TOKEN, NOTION_RESEARCH_DB
 Usage: python3 auto_save_qa.py [--dry-run] [--hours N] [--chat JID]
 """
 from __future__ import annotations
-import argparse, json, os, re, sqlite3, subprocess, sys, time
+import argparse, os, re, sqlite3, subprocess, sys, time
 import tempfile
-import urllib.request, urllib.error
 from typing import Callable
 
 import layer_format
@@ -35,9 +34,7 @@ import backstop_timing
 import run_lock
 import question_shape
 from latin import latinize
-import notion_retry
-
-API = "https://api.notion.com/v1"
+import notion_api
 
 # Resolve PaperClaw root relative to this script so the healer doesn't carry a
 # hardcoded user path. systemd's WorkingDirectory may differ, but this script
@@ -45,9 +42,6 @@ API = "https://api.notion.com/v1"
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 MSGS_DB = os.environ.get("PAPERCLAW_MSGS_DB", os.path.join(_REPO_ROOT, "store", "messages.db"))
 SAVE_SCRIPT = os.path.join(_REPO_ROOT, "groups", "main", "research-papers", "save_qa_callout.py")
-# See auto_fix_qa.py — Notion occasionally hangs mid-request; always use an
-# explicit timeout so a single bad call can't block the whole scan cycle.
-HTTP_TIMEOUT = 30
 
 # Common words to drop from title keyword extraction. If you add an entry,
 # make it lowercase — the membership test is case-insensitive.
@@ -82,79 +76,35 @@ MIN_ANSWER_CHARS = 1200           # substantive answer threshold
 MIN_PAPER_ANSWER_CHARS = 400      # ...relaxed once the pair is tied to a paper
 DEFAULT_LOOKBACK_HOURS = 48
 MAX_MSGS_PER_CHAT = 200           # cap scan per chat
-
-
-def headers() -> dict:
-    tok = os.environ.get("NOTION_TOKEN")
-    if not tok:
-        sys.exit("NOTION_TOKEN not set")
-    return {
-        "Authorization": f"Bearer {tok}",
-        "Notion-Version": "2022-06-28",
-        "Content-Type": "application/json",
-    }
-
-
-def _call(req):
-    """Open a Notion request, retrying the failures that are worth retrying."""
-    for attempt in range(1, notion_retry.MAX_RETRIES + 1):
-        try:
-            return json.loads(
-                urllib.request.urlopen(req, timeout=HTTP_TIMEOUT).read())
-        except urllib.error.HTTPError as err:
-            if not notion_retry.should_retry(err, attempt):
-                raise
-            time.sleep(notion_retry.retry_delay(err, attempt))
-    raise RuntimeError("unreachable")          # the loop either returns or raises
-
-
-def api_get(path: str) -> dict:
-    return _call(urllib.request.Request(API + path, headers=headers()))
-
-
-def api_post(path: str, body: dict) -> dict:
-    return _call(urllib.request.Request(
-        API + path, method="POST",
-        data=json.dumps(body).encode(), headers=headers(),
-    ))
+FIRST_PAGE = 100                  # children read of a callout, toggle or page body
 
 
 # ---- Notion ---------------------------------------------------------------
 
 def load_paper_pages() -> list[dict]:
-    """Return [{'id', 'title', 'url', 'keywords'}]. Uses sort-stabilized pagination
-    (see auto_fix_qa.py — unsorted queries silently drop pages)."""
+    """Return [{'id', 'title', 'url', 'keywords'}], in creation order."""
     db = os.environ.get("NOTION_RESEARCH_DB")
     if not db:
         sys.exit("NOTION_RESEARCH_DB not set")
     out: list[dict] = []
-    cur = None
-    while True:
-        body: dict = {
-            "page_size": 100,
-            "sorts": [{"timestamp": "created_time", "direction": "ascending"}],
-        }
-        if cur: body["start_cursor"] = cur
-        d = api_post(f"/databases/{db}/query", body)
-        for p in d["results"]:
-            title = ""
-            for k, v in p["properties"].items():
-                if v.get("type") == "title":
-                    title = "".join(r["plain_text"] for r in v["title"])
-                    break
-            url = ""
-            for v in p["properties"].values():
-                if v.get("type") == "url" and v.get("url"):
-                    url = v["url"]
-                    break
-            out.append({
-                "id": p["id"],
-                "title": title,
-                "url": url,          # carries the arxiv id, the one exact identifier
-                "keywords": extract_title_keywords(title),
-            })
-        if d.get("has_more"): cur = d["next_cursor"]
-        else: break
+    for p in notion_api.query(
+            db, [{"timestamp": "created_time", "direction": "ascending"}]):
+        title = ""
+        for k, v in p["properties"].items():
+            if v.get("type") == "title":
+                title = "".join(r["plain_text"] for r in v["title"])
+                break
+        url = ""
+        for v in p["properties"].values():
+            if v.get("type") == "url" and v.get("url"):
+                url = v["url"]
+                break
+        out.append({
+            "id": p["id"],
+            "title": title,
+            "url": url,          # carries the arxiv id, the one exact identifier
+            "keywords": extract_title_keywords(title),
+        })
     # Build the keyword-document-frequency table used by _weighted_kw.
     _KW_DF.clear()
     for p in out:
@@ -202,28 +152,19 @@ def fetch_top_callouts(page_id: str) -> list[dict]:
     """Return [{'question': str, 'body': str}] for each top-level toggle-style
     toggle callout on the page — used for already-saved detection by
     comparing either the question text or the answer body."""
-    cur, out = None, []
-    while True:
-        path = f"/blocks/{page_id}/children?page_size=100"
-        if cur: path += f"&start_cursor={cur}"
-        d = api_get(path); out.extend(d["results"])
-        if d.get("has_more"): cur = d["next_cursor"]
-        else: break
     results = []
-    for b in out:
+    for b in notion_api.children(page_id):
         if b["type"] != "callout": continue
         if not b.get("has_children"): continue
-        kids_path = f"/blocks/{b['id']}/children?page_size=100"
-        k = api_get(kids_path).get("results", [])
+        k = notion_api.children(b["id"])[:FIRST_PAGE]
         question = ""
         body_parts: list[str] = []
         if k and k[0]["type"] == "toggle":
             # toggle-style: toggle label is the question, toggle children are body
             question = "".join(r["plain_text"]
                                for r in k[0]["toggle"].get("rich_text", []))
-            tpath = f"/blocks/{k[0]['id']}/children?page_size=100"
             try:
-                tkids = api_get(tpath).get("results", [])
+                tkids = notion_api.children(k[0]["id"])[:FIRST_PAGE]
                 body_parts = [_block_text(bb) for bb in tkids]
             except Exception:
                 pass
@@ -379,8 +320,7 @@ def _page_has_text(page_id: str, min_chars: int = 2000) -> bool:
         return _TEXT_CACHE[page_id]
     chars = 0
     try:
-        d = api_get(f"/blocks/{page_id}/children?page_size=100")
-        for b in d.get("results", []):
+        for b in notion_api.children(page_id)[:FIRST_PAGE]:
             if b.get("type") == "image":
                 continue
             payload = b.get(b.get("type")) or {}

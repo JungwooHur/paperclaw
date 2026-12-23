@@ -42,7 +42,8 @@ Env: NOTION_TOKEN, NOTION_RESEARCH_DB
 from __future__ import annotations
 import argparse, os, re, sys
 
-import auto_save_qa as aq  # reuse DB load, keyword + IDF machinery, api helpers
+import auto_save_qa as aq  # reuse DB load, keyword + IDF machinery
+import notion_api
 
 # A body excerpt window this long matching verbatim is not a coincidence —
 # Korean prose has far more than 2^(48*entropy) distinct 48-grams.
@@ -50,6 +51,8 @@ WINDOW = 48
 STEP = 32
 # Cap candidate bodies we fetch when disambiguating (bounded API cost).
 MAX_BODY_CANDIDATES = 8
+# Most pages kept of those whose Paper URL carries one arxiv id.
+MAX_URL_MATCHES = 100
 
 
 def extract_arxiv_ids(text: str) -> list[str]:
@@ -69,9 +72,7 @@ def extract_page_ids(text: str) -> list[str]:
 
 def page_title(page_id: str) -> str | None:
     try:
-        d = aq.api_get(f"/pages/{page_id}")
-    except SystemExit:
-        return None
+        d = notion_api.page(page_id)
     except Exception:
         return None
     for v in d.get("properties", {}).values():
@@ -82,13 +83,14 @@ def page_title(page_id: str) -> str | None:
 
 def query_by_paper_url(arxiv_id: str) -> list[dict]:
     db = os.environ["NOTION_RESEARCH_DB"]
-    body = {"filter": {"property": "Paper URL", "url": {"contains": arxiv_id}}}
     try:
-        d = aq.api_post(f"/databases/{db}/query", body)
+        pages = notion_api.query(
+            db, [{"timestamp": "created_time", "direction": "ascending"}],
+            {"property": "Paper URL", "url": {"contains": arxiv_id}})
     except Exception:
         return []
     out = []
-    for p in d.get("results", []):
+    for p in pages[:MAX_URL_MATCHES]:
         title = ""
         for v in p["properties"].values():
             if v.get("type") == "title":
@@ -105,22 +107,11 @@ def _norm(s: str) -> str:
 def fetch_page_plaintext(page_id: str) -> str:
     """Concatenate top-level block text of a page (translations are top-level
     paragraphs/headings, so this is enough and cheap)."""
-    cur, parts = None, []
-    while True:
-        path = f"/blocks/{page_id}/children?page_size=100"
-        if cur:
-            path += f"&start_cursor={cur}"
-        try:
-            d = aq.api_get(path)
-        except Exception:
-            break
-        for b in d.get("results", []):
-            parts.append(aq._block_text(b))
-        if d.get("has_more"):
-            cur = d["next_cursor"]
-        else:
-            break
-    return _norm(" ".join(parts))
+    try:
+        blocks = notion_api.children(page_id)
+    except Exception:
+        blocks = []
+    return _norm(" ".join(aq._block_text(b) for b in blocks))
 
 
 def body_windows(text: str) -> list[str]:
@@ -212,9 +203,8 @@ def _depth_lines(page_id: str) -> list:
     """
     try:
         import descent
-        import verify_sections
         return descent.format_depth(
-            descent.parse_state(verify_sections.fetch_blocks(page_id)))
+            descent.parse_state(notion_api.children(page_id)))
     except Exception as e:  # pylint: disable=broad-except  (isolation point)
         print(f"  (depth unavailable: {type(e).__name__})", file=sys.stderr)
         return []

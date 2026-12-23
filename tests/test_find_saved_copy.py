@@ -8,6 +8,7 @@ until it left the look-back window: three pages collected over nine hundred
 copies in two days.
 """
 import auto_save_qa as aq
+from in_memory_page import para, text
 
 ASKED = "2026-09-23T11:29:00.000Z"
 REPLIED = "2026-09-23T11:32:00.000Z"
@@ -61,3 +62,44 @@ class TestNothingThere:
         aq.find_saved_copy(["own"], cache, lambda pid: [], "own", ASKED, REPLIED,
                            QUESTION, ANSWER)
         assert cache == {"own": []}
+
+
+def toggle_qa(question, answers):
+    """A Q&A callout as the writer lays it out: the question on a toggle."""
+    return {"type": "callout", "callout": {"rich_text": [], "children": [
+        {"type": "toggle", "toggle": {
+            "rich_text": [text(question)],
+            "children": [para(text(a)) for a in answers]}}]}}
+
+
+def legacy_qa(question, answers):
+    """A Q&A callout in the older layout: the question on the callout."""
+    return {"type": "callout", "callout": {
+        "rich_text": [text(question)],
+        "children": [para(text(a)) for a in answers]}}
+
+
+class TestReadingThePage:
+
+    def test_each_q_and_a_is_read_with_its_answer_past_a_long_body(
+            self, in_memory_page):
+        page = in_memory_page(
+            [para(text(f"본문 {n}")) for n in range(150)]
+            + [toggle_qa("Q: 첫 질문", ["첫 답", "둘째 줄"]),
+               legacy_qa("Q: 옛 질문", ["옛 답"])])
+        assert [(c["question"], c["body"])
+                for c in aq.fetch_top_callouts(page.page_id)] == [
+            ("Q: 첫 질문", "첫 답\n둘째 줄"), ("Q: 옛 질문", "옛 답")]
+
+    def test_its_own_earlier_copy_on_the_page_is_found(self, in_memory_page):
+        page = in_memory_page([toggle_qa(QUESTION, [ANSWER])])
+        assert aq.find_saved_copy(
+            [page.page_id], {}, aq.fetch_top_callouts, page.page_id, ASKED,
+            REPLIED, QUESTION, ANSWER) == "saved"
+
+    def test_a_page_notion_cannot_find_defers(self, in_memory_page):
+        in_memory_page()
+        missing = "0000000000000000000000000000dead"
+        assert aq.find_saved_copy(
+            [missing], {}, aq.fetch_top_callouts, missing, ASKED, REPLIED,
+            QUESTION, ANSWER) == "unknown"

@@ -5,7 +5,13 @@ lives after the injected reference list, where the body boundary already keeps
 every healer out. Structure is owned by a machine-readable state block; the
 rendered sections are what a person reads.
 """
+import json
+
+import pytest
+
 import descent
+from in_memory_page import heading, para, plain, text, texts
+import notion_api
 import reference_section
 
 
@@ -404,3 +410,106 @@ class TestTheRecordIsOutsideTheBody:
         anchor = reference_section.body_end_anchor(blocks)
 
         assert anchor == body[-1]["id"]
+
+
+TITLE = {"Paper Pages": {"id": "title", "type": "title", "title": [
+    {"type": "text", "text": {"content": "An Invented Paper", "link": None},
+     "plain_text": "An Invented Paper", "href": None}]}}
+BODY = [heading("서론"), para(text("본문 문단입니다. " * 120)),
+        heading("References"), para(text("[1] A. Author. A title. 2020."))]
+
+
+def layers(count, restatement="층 {}을 제 말로 쓴 문장."):
+    """A state of `count` passed layers; `restatement` is formatted with each
+    layer's number."""
+    return {"version": 1, "current": None, "nodes": [
+        passed_node(f"n{i}", f"층 {i}의 한 문장", restatement.format(i))
+        for i in range(count)]}
+
+
+def toggle_child(page_id, thesis):
+    """The first child of the record's section labelled `thesis`."""
+    section = next(b for b in notion_api.children(page_id)
+                   if b["type"] == "toggle" and plain(b) == thesis)
+    return notion_api.children(section["id"])[0]
+
+
+class TestWritingTheRecord:
+
+    def test_a_rewrite_leaves_one_record_holding_the_new_state(
+            self, in_memory_page):
+        page = in_memory_page(BODY + descent.render_blocks(a_state()),
+                              properties=TITLE)
+        state = descent.pick(a_state(), "n1")
+        report = descent.write(page.page_id, state, "invented", apply=True)
+        blocks = notion_api.children(page.page_id)
+        assert "refused" not in report
+        assert texts([b for b in blocks if b["type"] == "heading_1"]) == [
+            "서론", "References", descent.HEADING]
+        assert descent.parse_state(blocks) == state
+
+    def test_a_restatement_edited_on_the_page_is_kept(self, in_memory_page):
+        page = in_memory_page(BODY + descent.render_blocks(a_state()),
+                              properties=TITLE)
+        edited = toggle_child(page.page_id, "이 층의 한 문장")
+        notion_api.update_block(edited["id"], {
+            "paragraph": {"rich_text": [text("독자가 고친 문장입니다.")]}})
+        descent.write(page.page_id, a_state(), "invented", apply=True)
+        assert plain(toggle_child(page.page_id, "이 층의 한 문장")) == (
+            "독자가 고친 문장입니다.")
+
+    @pytest.mark.parametrize("kind", ["server_error", "conflict"])
+    def test_a_failed_append_leaves_the_old_record_untouched(
+            self, in_memory_page, kind):
+        page = in_memory_page(BODY + descent.render_blocks(a_state()),
+                              properties=TITLE)
+        before = notion_api.children(page.page_id)
+        page.fail_next_append(kind)
+        with pytest.raises(notion_api.NotionError):
+            descent.write(page.page_id, descent.pick(a_state(), "n1"),
+                          "invented", apply=True)
+        after = notion_api.children(page.page_id)
+        assert [b["id"] for b in after] == [b["id"] for b in before]
+        assert descent.parse_state(after) == a_state()
+
+    def test_after_an_unanswered_append_the_next_write_leaves_one_record(
+            self, in_memory_page):
+        page = in_memory_page(BODY + descent.render_blocks(a_state()),
+                              properties=TITLE)
+        state = descent.pick(a_state(), "n1")
+        page.fail_next_append("server_error", applied=True)
+        with pytest.raises(notion_api.OutcomeUnknown):
+            descent.write(page.page_id, state, "invented", apply=True)
+        assert texts(notion_api.children(page.page_id)).count(
+            descent.HEADING) == 2
+        descent.write(page.page_id, state, "invented", apply=True)
+        blocks = notion_api.children(page.page_id)
+        assert texts([b for b in blocks if b["type"] == "heading_1"]) == [
+            "서론", "References", descent.HEADING]
+        assert [descent.parse_state([b]) for b in blocks
+                if b["type"] == "code"] == [state]
+
+    @pytest.mark.parametrize("state", [
+        layers(30), layers(3, "𝑥" * 900 + " {}")], ids=["text", "astral"])
+    def test_a_state_over_one_text_s_limit_is_written_and_reads_back(
+            self, in_memory_page, state):
+        page = in_memory_page(BODY, properties=TITLE)
+        descent.write(page.page_id, state, "invented", apply=True)
+        assert descent.parse_state(notion_api.children(page.page_id)) == state
+
+    def test_a_record_longer_than_one_request_lands_whole_and_in_order(
+            self, in_memory_page):
+        page = in_memory_page(BODY, properties=TITLE)
+        descent.write(page.page_id, layers(120), "invented", apply=True)
+        blocks = notion_api.children(page.page_id)
+        assert descent.parse_state(blocks) == layers(120)
+        assert [plain(b) for b in blocks if b["type"] == "toggle"] == [
+            f"층 {i}의 한 문장" for i in range(120)]
+
+    def test_the_stored_state_is_printed(self, in_memory_page, monkeypatch,
+                                         capsys):
+        page = in_memory_page(BODY + descent.render_blocks(a_state()))
+        monkeypatch.setattr("sys.argv", ["descent.py", "--page", page.page_id,
+                                         "--state"])
+        assert descent.main() == 0
+        assert json.loads(capsys.readouterr().out) == a_state()

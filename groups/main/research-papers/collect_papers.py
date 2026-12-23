@@ -272,13 +272,13 @@ def classify_translation(blocks: list) -> str:
     return "PARTIAL" if partial else "TRANSLATED"
 
 
-def read_blocks(page_id, fetch=None):
+def read_blocks(page_id):
     """The page's top-level blocks, or None when they cannot be read."""
-    import urllib.error
+    import notion_api
     import verify_sections as vs
     try:
-        return (fetch or vs.fetch_blocks)(page_id)
-    except (urllib.error.URLError, OSError, ValueError):
+        return vs.fetch_blocks(page_id)
+    except notion_api.NotionError:
         return None
 
 
@@ -373,6 +373,7 @@ def clear_unprocessed(page_id) -> dict:
     (`was_cleared`).
     """
     import http.client
+    import notion_api
     import page_kind
     import verify_sections as vs
     from translate_fulltext import notion
@@ -380,7 +381,8 @@ def clear_unprocessed(page_id) -> dict:
         if not page_kind.is_paper(notion("GET", f"/pages/{page_id}")):
             return {"refused": "not a paper page"}
         plan = plan_clear(vs.fetch_blocks(page_id), _me_id())
-    except (RuntimeError, OSError, ValueError, http.client.HTTPException) as e:
+    except (RuntimeError, OSError, ValueError, http.client.HTTPException,
+            notion_api.NotionError) as e:
         return {"refused": f"page unreadable: {e}"[:200]}
     if "refused" in plan:
         return plan

@@ -54,7 +54,8 @@ import sys
 from html import unescape
 import urllib.request
 
-import auto_save_qa as aq  # shared Notion helpers: api_get, _block_text, headers
+import auto_save_qa as aq  # shared helper: _block_text
+import notion_api
 
 HEADING_TYPES = ("heading_1", "heading_2", "heading_3")
 
@@ -217,17 +218,8 @@ import latexml_math  # noqa: E402  (a formula read once, as the page stores it)
 
 
 def fetch_blocks(page_id: str) -> list:
-    """All top-level children of the page (paginated)."""
-    blocks, cursor = [], None
-    while True:
-        path = f"/blocks/{page_id}/children?page_size=100"
-        if cursor:
-            path += f"&start_cursor={cursor}"
-        d = aq.api_get(path)
-        blocks += d.get("results", [])
-        if not d.get("has_more"):
-            return blocks
-        cursor = d["next_cursor"]
+    """All top-level children of the page."""
+    return notion_api.children(page_id)
 
 
 def reading_order(blocks: list, children) -> list:
@@ -245,7 +237,7 @@ def reading_order(blocks: list, children) -> list:
 
 
 def page_title(page_id: str) -> str:
-    p = aq.api_get(f"/pages/{page_id}")
+    p = notion_api.page(page_id)
     for v in p.get("properties", {}).values():
         if v.get("type") == "title":
             return "".join(t["plain_text"] for t in v["title"])
