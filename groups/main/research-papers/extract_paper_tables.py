@@ -928,6 +928,12 @@ def plan_relocation(blocks: list, tables: list, me, sections=None) -> dict:
     whose table captions repeat is refused outright — that is
     `dedup_tables.py`'s pile, and moving it would only spread it.
 
+    A table two images show is `landed` when one of them, alone, would be in
+    place and the other, alone, would be moved, both are this integration's,
+    and the first carries the caption that move writes: the copy an insert
+    that got no answer left, and the old image. The old image is archived,
+    nothing is inserted, and its caption counts as no repeat.
+
     Args:
         blocks: The page's top-level blocks.
         tables: `parse_tables` of the source, in document order.
@@ -935,17 +941,15 @@ def plan_relocation(blocks: list, tables: list, me, sections=None) -> dict:
         sections: `ef.source_sections` of the source (see `table_anchors`).
 
     Returns:
-        `{"moves": [{"after": id, "items": [...]}], "recaption": [{"block",
-        "was", "caption"}], "left": [...]}`, or `{"refused": why}`. Each move
+        `{"moves": [{"after": id, "items": [...]}], "landed": [{"old", "copy",
+        "table"}], "recaption": [{"block", "was", "caption"}], "left": [...]}`,
+        or `{"refused": why}`. Each move
         is one insert: its items go in source order, and an item names the old
         block, the table, the caption to write and the image's file URL.
         Applying the plan and planning again plans nothing.
     """
     import collect_papers
 
-    if table_repeats(blocks) > 1:
-        return {"refused": "a table caption repeats on this page; "
-                           "clear the copies with dedup_tables.py first"}
     body = reference_section.body_blocks(blocks)
     where = {b["id"]: i for i, b in enumerate(body)}
     rank = {t["id"]: i for i, t in enumerate(tables)}
@@ -955,9 +959,9 @@ def plan_relocation(blocks: list, tables: list, me, sections=None) -> dict:
     counters = {}
     for t in tables:
         counters[t["num"]] = counters.get(t["num"], 0) + 1
-    plan = {"moves": [], "recaption": [], "left": []}
+    plan = {"moves": [], "landed": [], "recaption": [], "left": []}
 
-    shown, claims = [], {}
+    shown, images = [], {}
     for b in body:
         if b.get("type") != "image" or b.get("archived") or b.get("in_trash"):
             continue
@@ -974,47 +978,81 @@ def plan_relocation(blocks: list, tables: list, me, sections=None) -> dict:
             plan["left"].append({"block": b["id"], "why": why})
             continue
         shown.append((b, t))
-        claims[t["id"]] = claims.get(t["id"], 0) + 1
-    table_of = {b["id"]: t for b, t in shown if claims[t["id"]] == 1}
+        images.setdefault(t["id"], []).append(b)
+    table_of = {b["id"]: t for b, t in shown if len(images[t["id"]]) == 1}
 
-    in_place, staying = set(), {}
-    for a in {a for a in anchor.values() if a}:
-        last, j = -1, where[a] + 1
-        while j < len(body) and body[j].get("type") == "image":
-            t = table_of.get(body[j]["id"])
-            if t and anchor[t["id"]] == a and rank[t["id"]] > last:
-                last = rank[t["id"]]
-                in_place.add(body[j]["id"])
-                staying.setdefault(a, []).append((last, body[j]["id"]))
-            j += 1
+    def standing(table_of):
+        """The ids of the images in place, and per anchor their (rank, id) in
+        page order, when `table_of` gives the table each image shows."""
+        in_place, staying = set(), {}
+        for a in {a for a in anchor.values() if a}:
+            last, j = -1, where[a] + 1
+            while j < len(body) and body[j].get("type") == "image":
+                t = table_of.get(body[j]["id"])
+                if t and anchor[t["id"]] == a and rank[t["id"]] > last:
+                    last = rank[t["id"]]
+                    in_place.add(body[j]["id"])
+                    staying.setdefault(a, []).append((last, body[j]["id"]))
+                j += 1
+        return in_place, staying
+
+    def wanted(b, t):
+        """The caption image `b` of table `t` is to carry."""
+        want, has = placed_caption(t["num"], t["caption"]), _image_caption(b)
+        return (has if _cap_key(has) == _source_key(t) and not _cut_short(has, want)
+                else want)
+
+    def stays(b, t):
+        """Why image `b` of table `t`, not in place, is not moved; None when
+        it is."""
+        if not anchor[t["id"]]:
+            return "no anchor on the page"
+        if not anchors[t["id"]][1] and not _where_a_fallback_put_it(body, where[b["id"]]):
+            return "no text cites it, and it follows text that may"
+        if (not anchors[t["id"]][1]
+                and ef.in_section(body, where[anchor[t["id"]]], where[b["id"]])):
+            return "no text cites it, and it is already in its own section"
+        if not collect_papers._ours(b, me):
+            return "written or edited by a person"
+        if not _image_url(b):
+            return "no file to copy"
+        return None
+
+    landed = {}
+    for t in tables:
+        pair = images.get(t["id"], [])
+        if len(pair) != 2:
+            continue
+        alone = [b["id"] in standing({**table_of, b["id"]: t})[0] for b in pair]
+        if alone[0] == alone[1]:
+            continue
+        old, copy = pair if alone[1] else pair[::-1]
+        if (stays(old, t) is None and collect_papers._ours(copy, me)
+                and _image_caption(copy) == wanted(old, t)[:2000]):
+            landed[old["id"]] = copy["id"]
+            table_of[copy["id"]] = t
+    if table_repeats([b for b in blocks if b["id"] not in landed]) > 1:
+        return {"refused": "a table caption repeats on this page; "
+                           "clear the copies with dedup_tables.py first"}
+    in_place, staying = standing(table_of)
 
     batches = {}
     for b, t in shown:
-        want = placed_caption(t["num"], t["caption"])
-        has = _image_caption(b)
-        if _cap_key(has) == _source_key(t) and not _cut_short(has, want):
-            want = has
-        ours = collect_papers._ours(b, me)
+        want, has = wanted(b, t), _image_caption(b)
+        if b["id"] in landed:
+            plan["landed"].append({"old": b["id"], "copy": landed[b["id"]],
+                                   "table": t["id"]})
+            continue
         if b["id"] not in table_of:
             why = "several images show this table"
         elif b["id"] in in_place:
-            if ours and has != want[:2000]:
+            if collect_papers._ours(b, me) and has != want[:2000]:
                 plan["recaption"].append({"block": b["id"], "was": has,
                                           "caption": want})
             continue
-        elif not anchor[t["id"]]:
-            why = "no anchor on the page"
-        elif (not anchors[t["id"]][1]
-              and not _where_a_fallback_put_it(body, where[b["id"]])):
-            why = "no text cites it, and it follows text that may"
-        elif (not anchors[t["id"]][1]
-              and ef.in_section(body, where[anchor[t["id"]]], where[b["id"]])):
-            why = "no text cites it, and it is already in its own section"
-        elif not ours:
-            why = "written or edited by a person"
-        elif not _image_url(b):
-            why = "no file to copy"
         else:
+            why = stays(b, t)
+        if why is None:
             a = anchor[t["id"]]
             before = [bid for r, bid in staying.get(a, []) if r < rank[t["id"]]]
             batches.setdefault(before[-1] if before else a, []).append(
@@ -1051,6 +1089,7 @@ def relocate_tables(page_id: str, arxiv_id: str = None, apply: bool = False) -> 
     Dry run unless `apply`. Each move downloads the image from its own block,
     uploads it privately, inserts it after the anchor, and archives the old block
     only once that insert succeeded, so a failure leaves the old one where it was.
+    The old image of each of the plan's `landed` is archived, with no insert.
     """
     import collect_papers
     from heal_paper_pages import _skipped_pages
@@ -1077,12 +1116,24 @@ def relocate_tables(page_id: str, arxiv_id: str = None, apply: bool = False) -> 
     rep["would_move"] = [{"table": it["table"], "block": it["old"], "after": mv["after"]}
                          for mv in plan["moves"] for it in mv["items"]]
     rep["would_recaption"] = plan["recaption"]
+    rep["landed"] = plan["landed"]
     rep["left"] = plan["left"]
     if not apply:
         return rep
 
     fail = rep.setdefault("failed", [])
     archived = rep.setdefault("archived", [])
+
+    def archive(old):
+        try:
+            notion_api.archive_block(old)
+            archived.append(old)
+            rep["moved"] += 1
+        except notion_api.NotionError as e:
+            fail.append(f"archive {old}: {e}"[:200])
+
+    for pair in plan["landed"]:
+        archive(pair["old"])
     for move in plan["moves"]:
         children, olds = [], []
         for it in move["items"]:
@@ -1100,12 +1151,7 @@ def relocate_tables(page_id: str, arxiv_id: str = None, apply: bool = False) -> 
             fail.append(f"insert after {move['after']}: {e}"[:200])
             continue
         for old in olds:
-            try:
-                notion_api.archive_block(old)
-                archived.append(old)
-                rep["moved"] += 1
-            except notion_api.NotionError as e:
-                fail.append(f"archive {old}: {e}"[:200])
+            archive(old)
     for fix in plan["recaption"]:
         try:
             notion_api.update_block(fix["block"], {"image": {"caption": [

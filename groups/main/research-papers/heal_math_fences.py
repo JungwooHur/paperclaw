@@ -32,6 +32,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import notion_api  # noqa: E402
+import replace_blocks  # noqa: E402
 
 MAX_DEPTH = 4
 
@@ -42,14 +43,14 @@ def _code_text(block: dict) -> str:
 
 
 def _iter_code_blocks(page_id: str, max_depth: int = MAX_DEPTH):
-    """Every code block on the page, INCLUDING ones nested in a callout/toggle —
-    which is exactly where Q&A answers live."""
+    """Every code block on the page, nested ones included, each with the
+    children it was read among."""
     found = []
 
     def walk(blocks, depth):
         for b in blocks:
             if b.get("type") == "code":
-                found.append(b)
+                found.append((b, blocks))
             if b.get("has_children") and depth < max_depth:
                 try:
                     walk(notion_api.children(b["id"]), depth + 1)
@@ -71,7 +72,7 @@ def heal_page(page_id: str, apply: bool = False) -> dict:
         # end the run — the next cycle picks it up.
         rep["error"] = f"{type(e).__name__}: {e}"
         return rep
-    for b in blocks:
+    for b, siblings in blocks:
         rep["code_blocks"] += 1
         lang = (b.get("code") or {}).get("language", "")
         text = _code_text(b)
@@ -82,7 +83,7 @@ def heal_page(page_id: str, apply: bool = False) -> dict:
             # after it and only then archive the code — that order keeps the new
             # block in the old one's position and never leaves a gap on failure.
             try:
-                _swap(b, text)
+                _swap(b, text, siblings)
             except notion_api.NotionError as e:
                 rep["error"] = f"{type(e).__name__}: {e}"
                 rep["failed_swap"] = b["id"]
@@ -93,16 +94,15 @@ def heal_page(page_id: str, apply: bool = False) -> dict:
     return rep
 
 
-def _swap(block: dict, text: str) -> None:
-    """Put an equation block where this code block is, then archive the code."""
+def _swap(block: dict, text: str, siblings: list) -> None:
+    """Put an equation block where this code block, read among `siblings`, is."""
     parent = block.get("parent") or {}
     pid = (parent.get("page_id") or parent.get("block_id") or "").replace("-", "")
     if not pid:
         return
-    notion_api.append(pid, [{"object": "block", "type": "equation",
-                             "equation": {"expression": text.strip()}}],
-                      after=block["id"])
-    notion_api.archive_block(block["id"])
+    replace_blocks.replace(pid, [block["id"]],
+                           [{"object": "block", "type": "equation",
+                             "equation": {"expression": text.strip()}}], siblings)
 
 
 def main() -> int:

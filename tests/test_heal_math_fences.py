@@ -4,7 +4,7 @@ import sys
 import pytest
 
 import heal_math_fences as hf
-from in_memory_page import para, text
+from in_memory_page import nth_append, para, text
 import notion_api
 
 TOP = r"L = \sum_i \log p(x_i)"
@@ -60,6 +60,13 @@ class TestHealingAPage:
         assert describe(answer(page)) == [
             ("paragraph", "답변"), ("equation", NESTED), ("paragraph", "끝")]
 
+    def test_one_formula_fenced_twice_in_a_row_becomes_two_equations(
+            self, in_memory_page):
+        page = in_memory_page([code(TOP), code(TOP), para(text("끝"))])
+        hf.heal_page(page.page_id, apply=True)
+        assert describe(notion_api.children(page.page_id)) == [
+            ("equation", TOP), ("equation", TOP), ("paragraph", "끝")]
+
     def test_it_reports_the_code_blocks_it_saw_and_converted(
             self, in_memory_page):
         page = fenced_page(in_memory_page)
@@ -96,6 +103,23 @@ class TestHealingAPage:
         in_memory_page()
         rep = hf.heal_page("00000000-0000-0000-0000-0000000000ff")
         assert rep["error"].startswith("Refused: ")
+
+
+class TestAnInsertLeftWithoutAnAnswer:
+    """The pass after one whose insert of an equation got no answer."""
+
+    @pytest.mark.parametrize("applied", [True, False])
+    @pytest.mark.parametrize("insert", [1, 2])
+    def test_each_formula_stands_once_and_its_code_block_is_gone(
+            self, in_memory_page, insert, applied):
+        page = fenced_page(in_memory_page)
+        page.fail_when("dropped", nth_append(insert), applied=applied)
+        hf.heal_page(page.page_id, apply=True)
+        hf.heal_page(page.page_id, apply=True)
+        assert describe(notion_api.children(page.page_id))[:3] == [
+            ("paragraph", "본문"), ("equation", TOP), ("code", "x = 1")]
+        assert describe(answer(page)) == [
+            ("paragraph", "답변"), ("equation", NESTED), ("paragraph", "끝")]
 
 
 def run(monkeypatch, page_id):

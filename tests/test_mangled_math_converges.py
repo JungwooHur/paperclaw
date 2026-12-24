@@ -160,6 +160,15 @@ def plain(block):
     return "".join(s["plain_text"] for s in block[block["type"]]["rich_text"])
 
 
+def said(page):
+    """Each block of the page as its type and what it says: an equation's
+    expression, else its spans as (type, text)."""
+    return [(b["type"], b["equation"]["expression"] if b["type"] == "equation"
+             else [(s["type"], s["plain_text"])
+                   for s in b[b["type"]]["rich_text"]])
+            for b in notion_api.children(page.page_id)]
+
+
 # A swapped parse spread over two blocks Notion split, with a unit label inside
 # it: rebuilding it must also leave the label alone on the next pass.
 GENUINE = [
@@ -215,6 +224,21 @@ class TestTheRepairConverges:
         with pytest.raises(notion_api.OutcomeUnknown):
             hm.heal_page(page.page_id, apply=True)
         assert archived(page, before) == set()
+
+    @pytest.mark.parametrize("applied", [True, False])
+    def test_the_pass_after_a_lost_insert_leaves_the_rebuild_once(
+            self, in_memory_page, applied):
+        clean = in_memory_page(GENUINE)
+        hm.heal_page(clean.page_id, apply=True)
+        rebuilt = said(clean)
+        page = in_memory_page(GENUINE)
+        before = ids(page)
+        page.fail_next_append("dropped", applied=applied)
+        with pytest.raises(notion_api.OutcomeUnknown):
+            hm.heal_page(page.page_id, apply=True)
+        hm.heal_page(page.page_id, apply=True)
+        assert said(page) == rebuilt
+        assert archived(page, before) == {before[1], before[2]}
 
     def test_a_page_of_unit_labels_is_left_alone(self, in_memory_page):
         page = in_memory_page([with_unit(e) for e in UNIT_LABELS])

@@ -203,6 +203,7 @@ def heal_run_in(page_id: str, apply: bool = False) -> dict:
     """Split every run-in title on a page. Run by hand; see `main` below."""
     import notion_api
     import reference_section
+    import replace_blocks
 
     blocks = notion_api.children(page_id)
     rep = {"page": page_id, "split": 0}
@@ -215,8 +216,7 @@ def heal_run_in(page_id: str, apply: bool = False) -> dict:
             raise ValueError(f"text would change in {block['id']}; refusing")
         rep["split"] += 1
         if apply:
-            notion_api.append(page_id, [head, body], after=block["id"])
-            notion_api.archive_block(block["id"])
+            replace_blocks.replace(page_id, [block["id"]], [head, body], blocks)
     return rep
 
 

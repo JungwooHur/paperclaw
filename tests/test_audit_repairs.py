@@ -86,6 +86,27 @@ def test_a_failed_insert_archives_nothing(in_memory_page, repair, kind, seeded,
         b["id"] for b in notion_api.children(page.page_id)]
 
 
+@pytest.mark.parametrize("applied", [True, False])
+@pytest.mark.parametrize("repair, kind, seeded, replaced", [
+    (hv.promote_paragraph_headings, "HEADINGS_AS_PARAGRAPHS",
+     para(text("7 Conclusion (7 결론)")),
+     [("heading_1", "7 Conclusion (7 결론)")]),
+    (hv.split_bloated_headings, "HEADING_BLOAT",
+     written("heading_3", "Smooth power laws: " + BODY),
+     [("heading_3", "Smooth power laws:"), ("paragraph", BODY)])])
+def test_the_pass_after_a_lost_insert_leaves_the_new_blocks_once(
+        in_memory_page, repair, kind, seeded, replaced, applied):
+    page = in_memory_page([para(text("앞 문단.")), seeded,
+                           para(text("다음 문단."))])
+    findings = finding(kind, page, 1)
+    page.fail_next_append("dropped", applied=applied)
+    with pytest.raises(notion_api.OutcomeUnknown):
+        repair(page.page_id, findings, True)
+    assert repair(page.page_id, findings, True) == 1
+    assert left(page) == ([("paragraph", "앞 문단.")] + replaced
+                          + [("paragraph", "다음 문단.")])
+
+
 @pytest.mark.parametrize("repair, kind, seeded", [
     (hv.promote_paragraph_headings, "HEADINGS_AS_PARAGRAPHS",
      para(text("7 Conclusion (7 결론)"))),
