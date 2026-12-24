@@ -495,6 +495,19 @@ NOTION_TOKEN=... python3 groups/main/research-papers/tools/notion_probe.py --pag
   non-paper page.
 - **Any healer that deletes "everything after X" needs a fraction cap**, as
   `strip_backmatter` refuses a cut over half the page.
+- **A repair that changes what a block is replaces it through
+  `replace_blocks.replace`.** A block's type cannot be changed in place, so
+  the new blocks are inserted after the old ones, which are archived only
+  then: a failed insert leaves the page as it was. An append is not sent again
+  ("Calling Notion"), so an insert that landed without an answer ends the run
+  with both on the page. `replace` takes the parent's children as the run read
+  them and inserts nothing the blocks after the old ones already hold: the
+  same type and every field the write gives, rich text by its characters,
+  links and annotations, however Notion cut it into spans. What landed is
+  counted in the requests an append sends, 100 blocks each, so a replacement
+  cut between two requests is completed. An image does not compare, its upload
+  reading back as a signed URL: the table relocation finds a copy by its place,
+  caption and writer (`plan_relocation`'s `landed`).
 - **A loop that deletes and re-adds is invisible to a copy count; what prevents it
   is the writer and the remover consulting the same predicate.** If one ever
   recurs on the reference list, the tell is one page logging `REFERENCES injected`
@@ -637,11 +650,20 @@ NOTION_TOKEN=... python3 groups/main/research-papers/tools/notion_probe.py --pag
     "Writing a script or a repair". `PlacementNotUndoneError` in either line, or
     `OldImagesLeftError` in a `figure-heal error` line, is a page no later cycle
     repairs.
-  - `text-heal error`, `fence-heal error`, `table-heal error` or `verify-heal
-    error`: a repair that replaces a block inserts the new one before it
-    archives the old one, so an insert that landed leaves both, and a math fence
-    left so is converted again on the next cycle. Look at the page for a block
-    written twice.
+  - `text-heal error`, `fence-heal error` or `verify-heal error`: a repair
+    that replaces a block inserts the new ones before it archives the old one,
+    so an insert that landed leaves both. The next cycle finds the new blocks
+    after the old one, archives it and inserts nothing ("Writing a script or a
+    repair").
+  - `table-heal error`: the injector reads the table images on the page by
+    their captions, so the next cycle places only the tables still missing.
+    The flattened text those images replace is archived by a run that places a
+    table, so it stays when the insert that landed was that run's last:
+    archive it by hand.
+  - `insert after <id>: ...` in the `failed` list of
+    `extract_paper_tables.py --relocate`: run it again. Its report lists under
+    `landed` the old image of each copy that landed; it archives that image
+    and inserts nothing.
   - `ERROR notion-call` from `collect_papers.py --add-paper`: "A paper whose page
     create got no answer".
 - **`FAILED key=...` from `collect_papers.py --dedupe`** names a duplicate group

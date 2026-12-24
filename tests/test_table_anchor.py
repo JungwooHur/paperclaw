@@ -19,7 +19,7 @@ import extract_paper_figures as ef
 import extract_paper_tables as et
 import notion_api
 import notion_upload
-from in_memory_page import BOT_ID, layout, uploaded_as
+from in_memory_page import BOT_ID, layout, nth_append, uploaded_as
 
 ME = BOT_ID
 PERSON = "a-person"
@@ -677,7 +677,8 @@ def apply_plan(blocks, plan):
         at = next(i for i, b in enumerate(out) if b["id"] == move["after"])
         out[at + 1:at + 1] = [img("new-" + it["old"], it["caption"])
                               for it in move["items"]]
-    gone = {it["old"] for move in plan["moves"] for it in move["items"]}
+    gone = ({it["old"] for move in plan["moves"] for it in move["items"]}
+            | {pair["old"] for pair in plan["landed"]})
     out = [b for b in out if b["id"] not in gone]
     for fix in plan["recaption"]:
         b = next(b for b in out if b["id"] == fix["block"])
@@ -846,22 +847,97 @@ class TestPlanningARelocation:
 
 
 
+class TestTheCopyALostInsertLeft:
+    """An insert that got no answer leaves a table shown twice: by the old
+    image, and by its copy where the move put it."""
+
+    MENTION = [heading("h3", "3 Experiments (실험)"),
+               para("p3", "결과는 Table 2와 Table 3에 있다.")]
+    EXAMPLES = [heading("h4", "4 Analysis (분석)"),
+                para("p4", "Table 5의 예시를 보라.")]
+
+    def landed(self, blocks):
+        plan = et.plan_relocation(blocks, SOURCE, ME)
+        return [(pair["old"], pair["copy"]) for pair in plan["landed"]]
+
+    def left_alone(self, blocks):
+        plan = et.plan_relocation(blocks, SOURCE, ME)
+        assert plan["moves"] == [] and plan["landed"] == []
+        return {x["block"]: x["why"] for x in plan["left"]}
+
+    def test_every_table_of_one_insert_is_found(self):
+        blocks = page(heading("h2", "2 Method (방법)"),
+                      img("i2", "Table 2: Main results."),
+                      img("i3", "Table 3: Ablation."), *self.MENTION,
+                      img("n2", "Table 2: Main results."),
+                      img("n3", "Table 3: Ablation."))
+        plan = et.plan_relocation(blocks, SOURCE, ME)
+        assert self.landed(blocks) == [("i2", "n2"), ("i3", "n3")]
+        assert plan["moves"] == [] and plan["left"] == []
+        again = et.plan_relocation(apply_plan(blocks, plan), SOURCE, ME)
+        assert again == {"moves": [], "landed": [], "recaption": [], "left": []}
+
+    def test_an_old_image_further_down_the_same_run_of_images_is_found(self):
+        blocks = page(*self.MENTION, img("n2", "Table 2: Main results."),
+                      img("i3", "Table 3: Ablation."),
+                      img("i2", "Table 2: Main results."))
+        assert self.landed(blocks) == [("i2", "n2")]
+
+    def test_a_copy_with_the_corrected_caption_is_found(self):
+        blocks = page(heading("h2", "2 Method (방법)"), img("i5", "Table 5"),
+                      *self.EXAMPLES, img("n5", "Table 5: Prompt examples."))
+        assert self.landed(blocks) == [("i5", "n5")]
+
+    def test_two_copies_piled_at_the_mention_are_refused(self):
+        blocks = page(*self.MENTION, img("i2", "Table 2: Main results."),
+                      img("i2b", "Table 2: Main results."))
+        assert "refused" in et.plan_relocation(blocks, SOURCE, ME)
+
+    def test_an_image_in_place_under_another_caption_is_no_copy(self):
+        blocks = page(heading("h2", "2 Method (방법)"),
+                      img("i5", "Table 5: Prompt examples."),
+                      *self.EXAMPLES, img("n5", "Table 5"))
+        assert self.left_alone(blocks) == dict.fromkeys(
+            ["i5", "n5"], "several images show this table")
+
+    @pytest.mark.parametrize("person", [{"made": PERSON, "edited": PERSON},
+                                        {"edited": PERSON}],
+                             ids=["added", "edited"])
+    @pytest.mark.parametrize("theirs", ["i5", "n5"])
+    def test_an_image_a_person_added_or_edited_is_in_no_pair(self, theirs, person):
+        who = {theirs: person}
+        blocks = page(heading("h2", "2 Method (방법)"),
+                      img("i5", "Table 5", **who.get("i5", {})), *self.EXAMPLES,
+                      img("n5", "Table 5: Prompt examples.", **who.get("n5", {})))
+        assert self.left_alone(blocks) == dict.fromkeys(
+            ["i5", "n5"], "several images show this table")
+
+
 class TestAnAppliedRelocation:
     """`--relocate --apply` puts a table image after its mention and archives
     the old one once the new one is in."""
 
     HTML = "".join(table_html(t["id"], t["caption"]) for t in SOURCE[:3])
+    # Table 2's caption lies past the 8,000 characters the first parser read,
+    # so an image that parser placed is captioned a bare `Table 2`.
+    LONG_TABLE_2 = (
+        table_html("S1.T1", "Table 1: Settings.")
+        + '<figure id="S3.T2" class="ltx_table"><table>' + "<tr><td>1</td></tr>" * 500
+        + '</table><figcaption class="ltx_caption">Table 2: Main results.'
+        + '</figcaption></figure>'
+        + table_html("S3.T3", "Table 3: Ablation."))
 
-    def relocate(self, in_memory_page, monkeypatch):
+    def relocate(self, in_memory_page, monkeypatch, html=HTML,
+                 table_2="Table 2: Main results."):
         import heal_paper_pages
 
         blocks = page(
             img("i1", "Table 1: Settings."), heading("h2", "2 Method (방법)"),
-            img("i2", "Table 2: Main results."), para("p2", "방법 설명."),
+            img("i2", table_2), para("p2", "방법 설명."),
             heading("h3", "3 Experiments (실험)"),
             para("p3", "결과는 Table 2와 Table 3에 있다."), img("i3", "Table 3: Ablation."))
         monkeypatch.setattr(heal_paper_pages, "_skipped_pages", set)
-        monkeypatch.setattr(ef, "fetch_html", lambda _a: (self.HTML, "stub"))
+        monkeypatch.setattr(ef, "fetch_html", lambda _a: (html, "stub"))
         monkeypatch.setattr(ef, "upload_image_from_url",
                             lambda url: notion_upload.upload_image(url.split("?")[0]))
         return in_memory_page(blocks)
@@ -884,6 +960,32 @@ class TestAnAppliedRelocation:
         assert (rep["moved"], rep["archived"]) == (0, [])
         [failure] = rep["failed"]
         assert failure.startswith("insert after p3: ") and "outcome unknown" in failure
+
+    @pytest.mark.parametrize("applied", [True, False])
+    @pytest.mark.parametrize("html, table_2", [
+        (HTML, "Table 2: Main results."), (LONG_TABLE_2, "Table 2")],
+        ids=["its caption kept", "its caption corrected"])
+    def test_the_run_after_a_lost_insert_leaves_the_image_once(
+            self, in_memory_page, monkeypatch, html, table_2, applied):
+        page = self.relocate(in_memory_page, monkeypatch, html, table_2)
+        page.fail_next_append("dropped", applied=applied)
+        et.relocate_tables(page.page_id, "arxiv-id", apply=True)
+        rep = et.relocate_tables(page.page_id, "arxiv-id", apply=True)
+        assert layout(page) == [
+            "h1", "p1", "Table 1: Settings.", "h2", "p2", "h3", "p3",
+            "Table 2: Main results.", "Table 3: Ablation.", "h6", "p6"]
+        assert (rep["moved"], rep["archived"], rep["failed"]) == (1, ["i2"], [])
+
+    def test_a_dry_run_after_a_lost_insert_names_the_pair_and_archives_nothing(
+            self, in_memory_page, monkeypatch):
+        page = self.relocate(in_memory_page, monkeypatch)
+        page.fail_next_append("dropped", applied=True)
+        et.relocate_tables(page.page_id, "arxiv-id", apply=True)
+        before = notion_api.children(page.page_id)
+        rep = et.relocate_tables(page.page_id, "arxiv-id")
+        assert rep["landed"] == [
+            {"old": "i2", "copy": before[8]["id"], "table": "S3.T2"}]
+        assert notion_api.children(page.page_id) == before
 
 
 class TestWhichTableAnImageShows:
@@ -1053,6 +1155,33 @@ class TestANewPageWithARestartedCounter:
             ("p3", "picture-of-S3.T5", "Table 5: Main results."),
             ("pa", "picture-of-A1.T5", "Table A.5: Prompt used for evaluation.")]
         assert self.run_cycle(monkeypatch, page, html)["skipped_existing"]
+
+
+class TestAnInjectionWhoseInsertGotNoAnswer:
+    """The injector reads the tables a page holds by their captions, so the
+    cycle after a lost insert places only the ones still missing."""
+
+    HTML = (table_html("S2.T1", "Table 1: Settings.")
+            + table_html("S3.T2", "Table 2: Main results."))
+    BODY = ([para(f"b{i}", "본문 문장입니다. " * 20) for i in range(8)]
+            + [para("m1", "설정은 Table 1에 있다."),
+               para("m2", "결과는 Table 2에 있다.")])
+
+    @pytest.mark.parametrize("applied", [True, False])
+    @pytest.mark.parametrize("insert", [1, 2])
+    def test_the_next_cycle_leaves_each_table_once(self, in_memory_page,
+                                                   monkeypatch, insert, applied):
+        page = in_memory_page(self.BODY)
+        monkeypatch.setattr(ef, "fetch_html", lambda _a: (self.HTML, "stub"))
+        monkeypatch.setattr(et, "render_tables", lambda _a, tables, _o, _s: [
+            {"id": t["id"], "num": t["num"], "caption": t["caption"],
+             "path": "x.png"} for t in tables])
+        page.fail_when("dropped", nth_append(insert), applied=applied)
+        with pytest.raises(notion_api.OutcomeUnknown):
+            et.inject_tables(page.page_id, "arxiv-id", apply=True)
+        et.inject_tables(page.page_id, "arxiv-id", apply=True)
+        assert layout(page)[8:] == ["m1", "Table 1: Settings.",
+                                    "m2", "Table 2: Main results."]
 
 
 class TestAContainerOfSeveralTables:

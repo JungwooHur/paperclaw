@@ -49,6 +49,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import notion_api  # noqa: E402
+import replace_blocks  # noqa: E402
 
 KOREAN = re.compile(r"[가-힣]")
 # Display environments, including one left unterminated by a truncated translation.
@@ -332,11 +333,8 @@ def heal_page(page_id: str, apply: bool = False) -> dict:
             rep["truncated_runs"] += 1 if truncated else 0
             if not apply:
                 continue
-            # insert after the piece, then archive the originals — never the other
-            # way round, so a failed insert can't leave the section empty.
-            notion_api.append(page_id, children, after=blocks[piece[-1]]["id"])
-            for i in piece:
-                notion_api.archive_block(blocks[i]["id"])
+            replace_blocks.replace(page_id, [blocks[i]["id"] for i in piece],
+                                   children, blocks)
     return rep
 
 

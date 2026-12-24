@@ -286,6 +286,20 @@ class TestSplittingAPage:
             ph.heal_run_in(page.page_id, apply=True)
         assert run_in["id"] in ids(page)
 
+    @pytest.mark.parametrize("applied", [True, False])
+    def test_the_pass_after_a_lost_insert_leaves_the_split_once(
+            self, in_memory_page, applied):
+        page = self.run_in_page(in_memory_page)
+        page.fail_next_append("dropped", applied=applied)
+        with pytest.raises(notion_api.OutcomeUnknown):
+            ph.heal_run_in(page.page_id, apply=True)
+        ph.heal_run_in(page.page_id, apply=True)
+        assert kinds_and_texts(notion_api.children(page.page_id)) == [
+            ("paragraph", "앞 문단."),
+            ("heading_3", "Domain knowledge (도메인 지식)"),
+            ("paragraph", "이 시스템은 규칙만 사용합니다."),
+            ("paragraph", "뒤 문단.")]
+
     def test_without_apply_it_reports_and_writes_nothing(self,
                                                          in_memory_page):
         page = self.run_in_page(in_memory_page)

@@ -35,6 +35,7 @@ import paragraph_headings
 import list_markers
 import inline_emphasis
 import notion_api
+import replace_blocks
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _HEAD = ("heading_1", "heading_2", "heading_3")
@@ -294,6 +295,7 @@ def promote_paragraph_headings(page_id, findings, apply):
     """
     ids = [bid for f in findings if f.get("type") == "HEADINGS_AS_PARAGRAPHS"
            for bid in f.get("block_ids", [])]
+    siblings = notion_api.children(page_id) if apply and ids else []
     fixed = 0
     for bid in ids:
         block = notion_api.block(bid)
@@ -301,11 +303,7 @@ def promote_paragraph_headings(page_id, findings, apply):
         if new is None:
             continue
         if apply:
-            # A block's type cannot be changed in place, so the heading is
-            # inserted after the paragraph before the paragraph is archived —
-            # a failed insert can then never empty the section.
-            notion_api.append(page_id, [new], after=bid)
-            notion_api.archive_block(bid)
+            replace_blocks.replace(page_id, [bid], [new], siblings)
         fixed += 1
     return fixed
 
@@ -358,6 +356,7 @@ def split_bloated_headings(page_id, findings, apply):
            for bid in f.get("block_ids", [])]
     if not ids:
         return 0
+    siblings = notion_api.children(page_id) if apply else []
     moved = 0
     for bid in ids:
         block = notion_api.block(bid)
@@ -365,8 +364,7 @@ def split_bloated_headings(page_id, findings, apply):
         if pair is None:      # not a run-in title; the audit keeps reporting it
             continue
         if apply:
-            notion_api.append(page_id, list(pair), after=bid)
-            notion_api.archive_block(bid)
+            replace_blocks.replace(page_id, [bid], list(pair), siblings)
         moved += 1
     return moved
 
