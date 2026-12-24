@@ -100,7 +100,11 @@ Walk the rules top to bottom; the first that matches decides.
    `ExecStart=` line in `groups/main/research-papers/systemd/paperclaw-qa-heal.service`.
 7. **A paper script**, Python the main agent or the healer runs:
    `groups/main/research-papers/<name>.py` plus its `!` line in `.gitignore`; a dev
-   tool for those scripts goes in `groups/main/research-papers/tools/`.
+   tool for those scripts goes in `groups/main/research-papers/tools/`. A script
+   sends no request to Notion itself: it calls an operation of
+   `groups/main/research-papers/notion_api.py`, and uploads a file through
+   `groups/main/research-papers/notion_upload.py`
+   (`groups/main/research-papers/README.md`, "Calling Notion").
 8. **A host service or timer**: `systemd/`, a timer on `OnCalendar=`
    (`systemd/README.md`, "Timers"). It runs only once installed, so add it to the
    link loop in `.claude/skills/update/SKILL.md`, and to `setup/service.ts` when
@@ -122,7 +126,12 @@ Walk the rules top to bottom; the first that matches decides.
       `tests/test_pre_push.py` runs `.husky/pre-push`, and
       `tests/test_notebooklm_wrapper.py` runs `container/bin/notebooklm`.
     - What a paper-script test covers, and that both suites stay offline, is in
-      Development in root `CLAUDE.md`.
+      Development in root `CLAUDE.md`. The in-memory Notion page those tests run
+      on is `tests/in_memory_page.py`, its recording `tests/notion_probe.json`,
+      and the tool that records it
+      `groups/main/research-papers/tools/notion_probe.py`
+      (`groups/main/research-papers/README.md`, "Testing a script on the in-memory
+      page").
     - A check of a doc against the code reads the tracked file
       (`src/env-example.test.ts`, `src/debug-checklist.test.ts`,
       `tests/test_documented_commands.py`).

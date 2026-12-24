@@ -620,6 +620,35 @@ NOTION_TOKEN=... python3 groups/main/research-papers/tools/notion_probe.py --pag
   `link_page` reports `warning: body has no citations (N in source)` when the
   translation dropped every marker: **a page in that state needs re-translating; the
   linker cannot help it.**
+- **`outcome unknown, not sent again` marks a write whose outcome is not known.**
+  A server error, a dropped connection or a timeout answered an append, a page
+  create or an upload start, and the client did not send it again ("Calling
+  Notion"): the write may have landed. What the page needs depends on the line
+  that holds the text:
+  - `ERR insert:` or `<page id>: error OutcomeUnknown` from `auto_fix_qa.py`: it
+    deleted nothing, and its next run finds a copy that landed. `save FAIL:`
+    from `auto_save_qa.py`: the next run finds the question on the page and
+    writes no second copy.
+  - `reference-heal error ListCutShortError`: "A reference list cut short". A
+    later `REFERENCES completed ...` closes it; `REFERENCES cut-list record
+    removed: ...; the page is left as it is` leaves the list cut, and
+    `link_references.py --page <id> --force` rebuilds it.
+  - `figure-heal error` or `pdf-media-heal error`: the `--force` paragraph of
+    "Writing a script or a repair". `PlacementNotUndoneError` in either line, or
+    `OldImagesLeftError` in a `figure-heal error` line, is a page no later cycle
+    repairs.
+  - `text-heal error`, `fence-heal error`, `table-heal error` or `verify-heal
+    error`: a repair that replaces a block inserts the new one before it
+    archives the old one, so an insert that landed leaves both, and a math fence
+    left so is converted again on the next cycle. Look at the page for a block
+    written twice.
+  - `ERROR notion-call` from `collect_papers.py --add-paper`: "A paper whose page
+    create got no answer".
+- **`FAILED key=...` from `collect_papers.py --dedupe`** names a duplicate group
+  the run stopped on because one of its pages could not be read, updated or
+  archived; no archive follows a failed read. The other groups were handled and
+  the next cycle takes the group up again. A key that fails on every cycle is a
+  page to open by hand.
 
 ## Re-processing a page
 
