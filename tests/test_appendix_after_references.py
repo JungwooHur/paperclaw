@@ -85,7 +85,7 @@ def complete_translation(ratio=0.6):
     return {key: int(len(SPANS[key]) * ratio) for key, _ in SECTIONS}
 
 
-def audit(monkeypatch, capsys, text, sizes, extra=()):
+def audit(in_memory_page, monkeypatch, capsys, text, sizes, extra=()):
     """Findings of the full audit on a page with `sizes[key]` chars per section."""
     def block(kind, content, bid):
         return {"type": kind, "id": bid, "has_children": False,
@@ -97,11 +97,11 @@ def audit(monkeypatch, capsys, text, sizes, extra=()):
         page += [block("heading_2", f"{key} {title} (번역 제목)", f"h{key}"),
                  block("paragraph", (korean * 400)[:sizes[key]], f"p{key}")]
     page += list(extra)
-    monkeypatch.setattr(vs, "fetch_blocks", lambda _: page)
-    monkeypatch.setattr(vs, "page_title", lambda _: "a paper")
+    held = in_memory_page(page)
     monkeypatch.setattr(vs, "load_source_text", lambda *_: text)
-    monkeypatch.setattr(sys, "argv", ["verify_sections.py", "--page", "p",
-                                      "--arxiv", "test-paper", "--json"])
+    monkeypatch.setattr(sys, "argv", [
+        "verify_sections.py", "--page", held.page_id, "--arxiv", "test-paper",
+        "--json"])
     vs.main()
     return json.loads(capsys.readouterr().out)["findings"]
 
@@ -252,11 +252,13 @@ class TestTablesAreNotSource:
         got = self.measure(html_source(tables=table("A1.T1", rows=12), a1=ONE_SENTENCE))
         assert got["A.1"] is not None and got["A.1"] < len(ONE_SENTENCE) + 40
 
-    def test_the_audit_does_not_call_it_a_dropped_translation(self, monkeypatch, capsys):
+    def test_the_audit_does_not_call_it_a_dropped_translation(
+            self, in_memory_page, monkeypatch, capsys):
         sizes = complete_translation()
         sizes["A.1"] = 40
         html = html_source(tables=table("A1.T1", rows=12), a1=ONE_SENTENCE)
-        findings = audit(monkeypatch, capsys, vs.source_text_from_html(html), sizes,
+        findings = audit(in_memory_page, monkeypatch, capsys,
+                         vs.source_text_from_html(html), sizes,
                          extra=[{"type": "image", "id": "img", "image": {}}])
         assert [f for f in findings if f.get("section") == "A.1"] == []
 
@@ -329,13 +331,17 @@ class TestBackMatterAfterTheLastAppendix:
         got = measured(text)
         assert all(close_to(got[key], key) for key in ("2", "A", "A.1", "A.2")), got
 
-    def test_a_complete_last_appendix_is_not_reported(self, monkeypatch, capsys):
+    def test_a_complete_last_appendix_is_not_reported(
+            self, in_memory_page, monkeypatch, capsys):
         text = source(chrome=checklist() + "\n" + CHROME)
-        findings = audit(monkeypatch, capsys, text, complete_translation())
+        findings = audit(in_memory_page, monkeypatch, capsys, text,
+                         complete_translation())
         assert [f for f in findings if f.get("section") == "A.2"] == []
 
-    def test_a_short_last_appendix_is_not_a_dropped_translation(self, monkeypatch, capsys):
+    def test_a_short_last_appendix_is_not_a_dropped_translation(
+            self, in_memory_page, monkeypatch, capsys):
         monkeypatch.setitem(SPANS, "A.2", prose(300))
         text = source(chrome=checklist() + "\n" + CHROME)
-        findings = audit(monkeypatch, capsys, text, complete_translation())
+        findings = audit(in_memory_page, monkeypatch, capsys, text,
+                         complete_translation())
         assert [f for f in findings if f.get("section") == "A.2"] == []

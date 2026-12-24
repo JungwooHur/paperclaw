@@ -7,7 +7,8 @@ import pytest
 
 import extract_paper_figures as ef
 import heal_paper_pages as hp
-from in_memory_page import heading, nth_append, para, plain, text, texts
+from in_memory_page import (heading, nth_append, paper_row, para, plain, text,
+                            texts)
 import link_references as lr
 import notion_api
 
@@ -108,13 +109,15 @@ def translated():
     return blocks + [para(text(CITING))]
 
 
+ARXIV_ROW = paper_row("https://arxiv.org/abs/2401.12345")
+
+
 def translated_page(in_memory_page):
-    return in_memory_page(translated())
+    return in_memory_page(translated(), ARXIV_ROW)
 
 
 def wire(monkeypatch, count, hangul_from=float("inf")):
     """Points the source fetch at `natbib(count, hangul_from)`."""
-    monkeypatch.setattr(ef, "arxiv_id_from_page", lambda _p: "2401.12345")
     monkeypatch.setattr(ef, "fetch_html", lambda _a: (
         natbib(count, hangul_from), "https://example.org/"))
 
@@ -168,7 +171,7 @@ class TestACutListIsRecorded:
     def test_with_no_record_a_cut_list_is_left_unread(self, monkeypatch,
                                                       in_memory_page):
         page = in_memory_page(translated() + [heading("References")] + [
-            para(text(t)) for t in natbib_written(99)])
+            para(text(t)) for t in natbib_written(99)], ARXIV_ROW)
         before = notion_api.children(page.page_id)
         wire(monkeypatch, 150)
         fetched, fetch = [], ef.fetch_html

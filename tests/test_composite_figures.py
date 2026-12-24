@@ -17,7 +17,7 @@ import extract_pdf_media as pm
 import heal_paper_pages as hp
 import notion_api
 import notion_upload
-from in_memory_page import layout, uploaded_as
+from in_memory_page import layout, paper_row, uploaded_as
 
 SRC = "https://render.example/html/paper/"
 SVG = '<object type="image/svg+xml" data="d.svg" width="9" height="9"></object>'
@@ -316,7 +316,7 @@ def no_writes(monkeypatch, page):
         raise AssertionError("wrote to Notion")
 
     page.fail_when("conflict", lambda method, path: method != "GET")
-    monkeypatch.setattr(notion_upload, "send_file", refuse)
+    page.refuse_files(refuse)
     monkeypatch.setattr(ef, "upload_image_from_url", refuse)
 
 
@@ -348,11 +348,17 @@ def pdf_down(_source):
     raise OSError("PDF down")
 
 
-def on_page(in_memory_page, monkeypatch, blocks):
-    """The in-memory page holding `blocks`; an image the source links uploads
-    as the file its URL names."""
+def on_page(in_memory_page, monkeypatch, blocks, properties=None):
+    """The in-memory page holding `blocks`, with `properties` as
+    `in_memory_page` takes them; an image the source links uploads as the file
+    its URL names."""
     monkeypatch.setattr(ef, "upload_image_from_url", notion_upload.upload_image)
-    return in_memory_page(blocks)
+    return in_memory_page(blocks, properties)
+
+
+def cropped(path):
+    """Whether `path` is a crop's file: a source image uploads from its URL."""
+    return not path.startswith("https://")
 
 
 def source(in_memory_page, monkeypatch, html, page=BODY):
@@ -720,8 +726,10 @@ class TestAnAppliedRun:
     def test_an_image_that_fails_to_upload_is_left_out(
             self, in_memory_page, monkeypatch, tmp_path, failing, left, counts, unplaced):
         page = on_page(in_memory_page, monkeypatch, CITES)
-        monkeypatch.setattr(notion_upload if failing == "upload_image" else ef, failing,
-                            lambda _x: None)
+        if failing == "upload_image":
+            page.refuse_files(cropped)
+        else:
+            monkeypatch.setattr(ef, failing, lambda _x: None)
         monkeypatch.setattr(ef, "fetch_html", lambda _a: (PANELS + SINGLE, SRC))
         monkeypatch.setattr(pm, "fetch_pdf", lambda _s: drawn_pdf(tmp_path, DRAWN[:1]))
         rep = ef.inject_figures(page.page_id, "arxiv-id", apply=True)
@@ -758,7 +766,7 @@ class TestAnAppliedRun:
     def test_a_lettered_crop_that_fails_to_upload_is_reported_as_printed(
             self, in_memory_page, monkeypatch, tmp_path):
         page = on_page(in_memory_page, monkeypatch, CITES)
-        monkeypatch.setattr(notion_upload, "upload_image", lambda _path: None)
+        page.refuse_files(cropped)
         monkeypatch.setattr(ef, "fetch_html", lambda _a: (APPENDIX + SINGLE, SRC))
         pdf_render(monkeypatch, tmp_path, crops=["A.1"])
         rep = ef.inject_figures(page.page_id, "arxiv-id", apply=True)
@@ -787,14 +795,14 @@ class TestAnAppliedRun:
 
     def test_the_next_cycle_with_a_working_pdf_places_as_a_clean_run(
             self, in_memory_page, monkeypatch, tmp_path):
-        monkeypatch.setattr(ef, "ensure_arxiv_id", lambda _p, apply: "arxiv-id")
+        row = paper_row("https://arxiv.org/abs/2401.12345")
         monkeypatch.setattr(ef, "fetch_html", lambda _a: (PANELS + SINGLE, SRC))
         working = lambda _s: drawn_pdf(tmp_path, DRAWN[:1])
-        clean = on_page(in_memory_page, monkeypatch, CITES)
+        clean = on_page(in_memory_page, monkeypatch, CITES, row)
         monkeypatch.setattr(pm, "fetch_pdf", working)
         want = ef.heal_figures(clean.page_id, apply=True)
         clean_layout = layout(clean)
-        page = on_page(in_memory_page, monkeypatch, CITES)
+        page = on_page(in_memory_page, monkeypatch, CITES, row)
         monkeypatch.setattr(pm, "fetch_pdf", pdf_down)
         assert "error" in ef.heal_figures(page.page_id, apply=True)
         monkeypatch.setattr(pm, "fetch_pdf", working)
@@ -807,13 +815,7 @@ class TestAnAppliedRun:
     def test_the_pdf_and_crops_it_made_are_gone_once_it_ends(
             self, in_memory_page, monkeypatch, tmp_path, apply, fails):
         page = on_page(in_memory_page, monkeypatch, CITES)
-
-        def send_file(upload, path, content_type):
-            if not os.path.exists(path):
-                return "pending"
-            page.finish_upload(upload["id"])
-            return "uploaded"
-        monkeypatch.setattr(notion_upload, "send_file", send_file)
+        page.refuse_files(lambda path: not os.path.exists(path))
         monkeypatch.setattr(ef, "fetch_html", lambda _a: (PANELS + SINGLE, SRC))
         fetched, crop_dirs, render = [], [], pm.render_media
 

@@ -9,7 +9,7 @@ import extract_pdf_media as pm
 import heal_paper_pages as hp
 import notion_api
 import notion_upload
-from in_memory_page import layout, nth_append
+from in_memory_page import layout, nth_append, paper_row
 
 SRC = "https://render.example/html/paper/"
 
@@ -53,13 +53,17 @@ BODY = [para("p", "본문 " * 600), para("m1", "Figure 1을 보라."),
 OLD = [image("old1", "Figure 1: Old one."), image("old2", "Figure 2: Old two.")]
 
 
+# The row of every page held: a paper whose `Paper URL` is an arXiv address.
+ARXIV_ROW = paper_row("https://arxiv.org/abs/2401.12345")
+
+
 def figure_injector(in_memory_page, monkeypatch, blocks, media=(1, 2)):
     """The page holding `blocks`, and a function running the figure injector
     on it, applied, the source holding a figure of each number in `media`."""
     html = "".join(html_figure(n, NEW[n - 1]) for n in media)
     monkeypatch.setattr(ef, "fetch_html", lambda _a: (html, SRC))
     monkeypatch.setattr(ef, "upload_image_from_url", notion_upload.upload_image)
-    page = in_memory_page(blocks)
+    page = in_memory_page(blocks, ARXIV_ROW)
     return page, lambda force=False: ef.inject_figures(
         page.page_id, "arxiv-id", apply=True, force=force)
 
@@ -71,7 +75,7 @@ def pdf_media_injector(in_memory_page, monkeypatch, blocks, media=(1, 2)):
     monkeypatch.setattr(pm, "fetch_pdf", lambda _s: "paper.pdf")
     monkeypatch.setattr(pm, "render_media", lambda *_a, **_k: {
         ("figure", n): pdf_figure(n, NEW[n - 1]) for n in media})
-    page = in_memory_page(blocks)
+    page = in_memory_page(blocks, ARXIV_ROW)
     return page, lambda force=False: pm.inject(
         page.page_id, "paper.pdf", apply=True, force=force, kinds=("figure",),
         keep_text=True)
@@ -200,7 +204,6 @@ class TestTheHealersLine:
     def test_it_names_a_failed_placement_and_its_failed_rollback(
             self, in_memory_page, monkeypatch, capsys, heal, injector, label):
         page, _ = injector(in_memory_page, monkeypatch, BODY)
-        monkeypatch.setattr(ef, "ensure_arxiv_id", lambda _p, apply: "arxiv-id")
         if heal == "heal_pdf_media":
             monkeypatch.setattr(ef, "fetch_html", lambda _a: (None, None))
         monkeypatch.setattr(hp, "_skipped_pages", lambda: set())

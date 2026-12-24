@@ -15,6 +15,8 @@ import pytest
 
 from conftest import SCRIPTS
 
+TESTS = os.path.dirname(os.path.abspath(__file__))
+
 
 def noisy_pdf(path):
     """A one-page PDF with text and an annotation MuPDF cannot draw."""
@@ -31,12 +33,13 @@ def noisy_pdf(path):
 
 AUDIT = """
 import sys
+import notion_api
+from in_memory_page import InMemoryPage, heading
 import verify_sections as vs
-heading = {"id": "h", "type": "heading_2",
-           "heading_2": {"rich_text": [{"plain_text": "1 Introduction (서론)"}]}}
-vs.fetch_blocks = lambda page: [heading]
-vs.page_title = lambda page: "a paper"
-sys.argv = ["verify_sections.py", "--page", "p", "--source", sys.argv[1], "--json"]
+page = InMemoryPage([heading("1 Introduction (서론)", 2)])
+notion_api.transport = page
+sys.argv = ["verify_sections.py", "--page", page.page_id, "--source",
+            sys.argv[1], "--json"]
 sys.exit(vs.main())
 """
 REMAP = """
@@ -93,7 +96,8 @@ CASES = {
 def test_mupdf_messages_reach_stderr_not_stdout(case, tmp_path):
     proc = subprocess.run([sys.executable, *CASES[case](tmp_path)],
                           capture_output=True, text=True, timeout=120,
-                          env={**os.environ, "PYTHONPATH": SCRIPTS})
+                          env={**os.environ,
+                               "PYTHONPATH": os.pathsep.join((SCRIPTS, TESTS))})
     assert "MuPDF error" in proc.stderr, proc.stderr[-2000:]
     assert "MuPDF" not in proc.stdout, proc.stdout[:2000]
     if case == "pdf_check":

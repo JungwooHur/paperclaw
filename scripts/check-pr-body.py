@@ -44,7 +44,6 @@ import re
 import subprocess
 import sys
 import time
-import urllib.request
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.path.join(REPO_ROOT, "scripts")
@@ -113,27 +112,21 @@ def known_section_titles(page_limit=40):
         return []
     sys.path.insert(0, os.path.join(REPO_ROOT, "groups", "main", "research-papers"))
     try:
+        import notion_api
         import verify_sections as vs
         from save_qa_callout import block_text, HEADING_LEVEL
     except Exception:
         return []
-    h = {"Authorization": f"Bearer {tok}", "Notion-Version": "2022-06-28",
-         "Content-Type": "application/json"}
-    body = json.dumps({"page_size": page_limit,
-                       "sorts": [{"timestamp": "last_edited_time",
-                                  "direction": "descending"}]}).encode()
-    req = urllib.request.Request(f"https://api.notion.com/v1/databases/{db}/query",
-                                 data=body, headers=h, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            pages = json.load(r)["results"]
-    except Exception:
+        pages = notion_api.query(db, limit=page_limit, sorts=[
+            {"timestamp": "last_edited_time", "direction": "descending"}])
+    except notion_api.NotionError:
         return []
     titles = set()
     for p in pages:
         try:
-            blocks = vs.fetch_blocks(p["id"].replace("-", ""))
-        except Exception:
+            blocks = notion_api.children(p["id"].replace("-", ""))
+        except notion_api.NotionError:
             continue
         for b in blocks:
             if not HEADING_LEVEL.get(b["type"]):

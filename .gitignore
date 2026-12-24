@@ -20,7 +20,6 @@ groups/global/*
 !groups/main/research-papers/
 groups/main/research-papers/*
 !groups/main/research-papers/collect_papers.py
-!groups/main/research-papers/process_papers.py
 !groups/main/research-papers/save_qa_callout.py
 !groups/main/research-papers/auto_fix_qa.py
 !groups/main/research-papers/auto_save_qa.py
@@ -51,7 +50,6 @@ groups/main/research-papers/*
 !groups/main/research-papers/list_markers.py
 !groups/main/research-papers/inline_emphasis.py
 !groups/main/research-papers/paragraph_headings.py
-!groups/main/research-papers/notion_retry.py
 !groups/main/research-papers/notion_api.py
 !groups/main/research-papers/question_shape.py
 !groups/main/research-papers/latin.py

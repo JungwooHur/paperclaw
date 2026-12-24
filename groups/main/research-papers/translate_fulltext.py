@@ -22,8 +22,7 @@ This tool instead:
      not summarize), with an empty/short retry and a length-ratio check.
   4. Assembles per-source (heading_1 from the source title + chunk bodies) and
      converts markdown via save_qa_callout.build_answer_blocks.
-  5. Replaces the Notion page rate-safely (429 backoff, paced < 3 req/s).
-  6. Runs the verify_sections gate.
+  5. Replaces the Notion page through `notion_api`.
 
 Resumable: chunk translations are cached under --workdir; re-running skips
 finished chunks. Translation and rebuild are separate phases (--no-apply to
@@ -40,61 +39,10 @@ import re
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
-
-import notion_retry
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import notion_api
 import save_qa_callout as sq
-import verify_sections as vs
-
-API = "https://api.notion.com/v1"
-
-
-def notion(method, path, body=None, tries=12):
-    tok = os.environ.get("NOTION_TOKEN")
-    if not tok:
-        sys.exit("NOTION_TOKEN environment variable must be set")
-    last = None
-    for a in range(tries):
-        try:
-            req = urllib.request.Request(
-                API + path,
-                data=json.dumps(body).encode() if body else None, method=method,
-                headers={"Authorization": f"Bearer {tok}",
-                         "Notion-Version": "2022-06-28",
-                         "Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                return json.load(resp)
-        except urllib.error.HTTPError as e:
-            last = e
-            # One policy, in `notion_retry`, so this and the read path in
-            # `auto_save_qa` cannot drift into two different ideas of what is
-            # worth repeating and for how long.
-            if notion_retry.should_retry(e, a + 1, max_retries=tries):
-                time.sleep(notion_retry.retry_delay(e, a + 1))
-                continue
-            # Notion says exactly which block is invalid and why, in the response
-            # BODY — "body.children[37].equation.expression should be not empty".
-            # Re-raising the bare HTTPError threw that away, leaving only
-            # "HTTP Error 400: Bad Request" for a 474-block upload: the one fact
-            # needed to fix it, discarded at the moment it arrived.
-            detail = ""
-            try:
-                detail = e.read().decode("utf-8", "replace")[:500]
-            except Exception:
-                pass
-            raise RuntimeError(
-                f"Notion {method} {path} -> HTTP {e.code}: {detail or e.reason}"
-            ) from e
-        except (urllib.error.URLError, TimeoutError, OSError) as e:
-            # transient network/read timeout — retry (a mid-rebuild crash here
-            # would leave the page half-archived). Backoff and try again.
-            last = e
-            time.sleep(2 + 2 * a)
-            continue
-    raise last
 
 
 def nb(*args, timeout=300):
@@ -380,16 +328,13 @@ def main():
         print("translation done (--apply to rebuild the page)", flush=True)
         return
 
-    # Phase 2: rate-safe page replace.
-    old = vs.fetch_blocks(args.page)
+    # Phase 2: page replace.
+    old = notion_api.children(args.page)
     print(f"archiving {len(old)} old blocks...", flush=True)
     for b in old:
-        notion("PATCH", f"/blocks/{b['id']}", {"archived": True})
-        time.sleep(0.35)
+        notion_api.archive_block(b["id"])
     print("appending...", flush=True)
-    for i in range(0, len(blocks), 90):
-        notion("PATCH", f"/blocks/{args.page}/children", {"children": blocks[i:i+90]})
-        time.sleep(0.6)
+    notion_api.append(args.page, blocks)
     print(f"rebuilt with {len(blocks)} blocks", flush=True)
 
 

@@ -7,6 +7,7 @@ translation reads as SUMMARIZED or CONTENT_LOSS, or a short one passes.
 """
 import contextlib
 import io
+import itertools
 import json
 
 import pytest
@@ -642,6 +643,19 @@ def block(kind, text):
     return {"type": kind, "id": text[:8], kind: {"rich_text": [{"plain_text": text}]}}
 
 
+def held(blocks, ids=None):
+    """`blocks` as an in-memory page holds them: each with an id of its own
+    and its type object, nested children inside it."""
+    ids = itertools.count() if ids is None else ids
+    out = []
+    for b in blocks:
+        content = dict(b.get(b["type"], {}))
+        if "children" in content:
+            content["children"] = held(content["children"], ids)
+        out.append({**b, "id": f"block-{next(ids)}", b["type"]: content})
+    return out
+
+
 class TestTranslatedCaptionsOnThePage:
 
     BODY = "본문은 규모가 커질수록 오차가 빠르게 줄어든다는 것을 보여준다. " * 10
@@ -658,34 +672,37 @@ class TestTranslatedCaptionsOnThePage:
                         "표 1. 데이터셋에서의 성능.", "Fig. 8 | 오차의 변화."):
             assert self.chars(caption) == len(self.BODY), caption
 
-    def test_a_section_of_floats_only_is_not_empty(self, monkeypatch):
+    def test_a_section_of_floats_only_is_not_empty(
+            self, in_memory_page, monkeypatch):
         blocks = [block("heading_3", "E.1 Hyperparameters"), {"type": "image", "id": "i"},
                   block("paragraph", "Table 7: 학습률과 배치 크기 | 3e-4 | 256 |" * 3),
                   block("heading_3", "E.2 Compute"), block("paragraph", self.BODY)]
-        monkeypatch.setattr(vs, "fetch_blocks", lambda page: blocks)
-        monkeypatch.setattr(vs, "page_title", lambda page: "a paper")
+        page = in_memory_page(held(blocks))
         monkeypatch.setattr(vs, "load_source_text", lambda *a: (
             "E.1 Hyperparameters\n" + _TABLE_ROWS + "\nE.2 Compute\n" + prose(600)))
-        monkeypatch.setattr("sys.argv", ["verify_sections.py", "--page", "p",
-                                         "--source", "x.pdf", "--json"])
+        monkeypatch.setattr("sys.argv", [
+            "verify_sections.py", "--page", page.page_id, "--source", "x.pdf",
+            "--json"])
         findings = audit_json()
         assert not [f for f in findings if f.get("section") == "E.1"], findings
 
-    def test_a_parent_of_caption_only_subsections_is_not_empty(self, monkeypatch):
+    def test_a_parent_of_caption_only_subsections_is_not_empty(
+            self, in_memory_page, monkeypatch):
         blocks = [block("heading_2", "4 Experimental Details"),
                   block("heading_3", "Hyperparameters"), {"type": "image", "id": "i"},
                   block("paragraph", "Table 7: 학습률과 배치 크기 | 3e-4 | 256 |" * 3),
                   block("heading_2", "5 Compute"), block("paragraph", self.BODY)]
-        monkeypatch.setattr(vs, "fetch_blocks", lambda page: blocks)
-        monkeypatch.setattr(vs, "page_title", lambda page: "a paper")
+        page = in_memory_page(held(blocks))
         monkeypatch.setattr(vs, "load_source_text", lambda *a: (
             "Hyperparameters\n" + _TABLE_ROWS + "\n5 Compute\n" + prose(600)))
-        monkeypatch.setattr("sys.argv", ["verify_sections.py", "--page", "p",
-                                         "--source", "x.pdf", "--json"])
+        monkeypatch.setattr("sys.argv", [
+            "verify_sections.py", "--page", page.page_id, "--source", "x.pdf",
+            "--json"])
         findings = audit_json()
         assert not [f for f in findings if f.get("section") == "4"], findings
 
-    def test_a_short_intro_over_translated_tables_is_no_content_loss(self, monkeypatch):
+    def test_a_short_intro_over_translated_tables_is_no_content_loss(
+            self, in_memory_page, monkeypatch):
         captions = [f"Table {n}: 모델이 생성한 응답 예시와 평가자가 매긴 점수의 비교." * 4
                     for n in range(4, 11)]
         blocks = [block("heading_3", "D.2 Sample Responses"),
@@ -693,12 +710,12 @@ class TestTranslatedCaptionsOnThePage:
         for caption in captions:
             blocks += [{"type": "image", "id": "i"}, block("paragraph", caption)]
         blocks += [block("heading_3", "D.3 Compute"), block("paragraph", self.BODY)]
-        monkeypatch.setattr(vs, "fetch_blocks", lambda page: blocks)
-        monkeypatch.setattr(vs, "page_title", lambda page: "a paper")
+        page = in_memory_page(held(blocks))
         monkeypatch.setattr(vs, "load_source_text", lambda *a: (
             "D.2 Sample Responses\n" + prose(9000) + "\nD.3 Compute\n" + prose(600)))
-        monkeypatch.setattr("sys.argv", ["verify_sections.py", "--page", "p",
-                                         "--source", "x.pdf", "--json"])
+        monkeypatch.setattr("sys.argv", [
+            "verify_sections.py", "--page", page.page_id, "--source", "x.pdf",
+            "--json"])
         found = [f["type"] for f in audit_json() if f.get("section") == "D.2"]
         assert found == ["SUMMARIZED"], found
 
@@ -723,24 +740,27 @@ class TestTextBesideAFigure:
     BODY = TestTranslatedCaptionsOnThePage.BODY
     CAPTION = "Figure 5: 각 설정에서 얻은 정성적 결과."
 
-    def test_a_section_whose_text_sits_in_a_column_list_measures_it(self, monkeypatch):
-        children = {
-            "page": [block("heading_3", "6.1 Qualitative Results"),
-                     block("paragraph", self.INTRO),
-                     {"type": "column_list", "id": "columns", "has_children": True},
-                     block("heading_3", "6.2 Limitations"), block("paragraph", self.BODY)],
-            "columns": [{"type": "column", "id": "left", "has_children": True},
-                        {"type": "column", "id": "right", "has_children": True}],
-            "left": [{"type": "image", "id": "img"}, block("paragraph", self.CAPTION)],
-            "right": [block("paragraph", self.BODY), block("paragraph", self.BODY)],
-        }
-        monkeypatch.setattr(vs, "fetch_blocks", children.__getitem__)
-        monkeypatch.setattr(vs, "page_title", lambda page: "a paper")
+    def test_a_section_whose_text_sits_in_a_column_list_measures_it(
+            self, in_memory_page, monkeypatch):
+        left = [{"type": "image", "id": "img"},
+                block("paragraph", self.CAPTION)]
+        right = [block("paragraph", self.BODY), block("paragraph", self.BODY)]
+        columns = [
+            {"type": "column", "id": "left", "column": {"children": left}},
+            {"type": "column", "id": "right", "column": {"children": right}}]
+        page = in_memory_page(held([
+            block("heading_3", "6.1 Qualitative Results"),
+            block("paragraph", self.INTRO),
+            {"type": "column_list", "id": "columns",
+             "column_list": {"children": columns}},
+            block("heading_3", "6.2 Limitations"),
+            block("paragraph", self.BODY)]))
         monkeypatch.setattr(vs, "load_source_text", lambda *a: (
             "6.1 Qualitative Results\n" + prose(1500) + "\n6.2 Limitations\n"
             + prose(700)))
-        monkeypatch.setattr("sys.argv", ["verify_sections.py", "--page", "page",
-                                         "--source", "x.pdf", "--json"])
+        monkeypatch.setattr("sys.argv", [
+            "verify_sections.py", "--page", page.page_id, "--source", "x.pdf",
+            "--json"])
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             vs.main()

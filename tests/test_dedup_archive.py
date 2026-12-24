@@ -845,7 +845,6 @@ class TestABlockTheTextCheckDoesNotRead:
 
 def test_a_refused_page_s_journal_shows_the_refusal_and_its_audit_flags(
         in_memory_page, monkeypatch, capsys):
-    import extract_paper_figures
     import heal_paper_pages as hp
     blocks = TestAParentKeepingItsRicherLaterCopy.page(SETUP)
     pid = in_memory_page(blocks).page_id
@@ -854,7 +853,6 @@ def test_a_refused_page_s_journal_shows_the_refusal_and_its_audit_flags(
                  "heal_equations", "heal_mangled", "heal_fences", "heal_figures",
                  "heal_tables", "heal_pdf_media", "heal_references"):
         monkeypatch.setattr(hp, name, lambda *a, **k: {})
-    monkeypatch.setattr(extract_paper_figures, "arxiv_id_from_page", lambda pid: None)
     monkeypatch.setattr(hv, "audit", lambda pid, arxiv=None: {"findings": [
         {"type": "DUPLICATE", "section": "3.1", "detail": "repeated"},
         {"type": "MISSING", "section": "5", "detail": "absent"}]})

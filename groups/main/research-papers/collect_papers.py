@@ -15,6 +15,8 @@ from datetime import datetime, timedelta
 from xml.etree import ElementTree as ET
 from difflib import SequenceMatcher
 
+import notion_api
+
 # The container path first, then the script's own directory. Hardcoding only the
 # container path meant every host-side run of --add-paper died on FileNotFoundError,
 # so the one sanctioned way to create a paper page could not be used while
@@ -23,8 +25,10 @@ _CONTAINER_CONFIG = "/workspace/group/research-papers/config.json"
 CONFIG_PATH = (_CONTAINER_CONFIG if os.path.exists(_CONTAINER_CONFIG)
                else os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                  "config.json"))
-NOTION_TOKEN = os.environ.get("NOTION_TOKEN")
 NOTION_DB = os.environ.get("NOTION_RESEARCH_DB")
+# The orders intake reads the research database in, by creation.
+OLDEST_FIRST = [{"timestamp": "created_time", "direction": "ascending"}]
+NEWEST_FIRST = [{"timestamp": "created_time", "direction": "descending"}]
 
 def load_config():
     with open(CONFIG_PATH, 'r') as f:
@@ -155,13 +159,6 @@ def _find_existing_page(paper_url, title=None):
       - URL-only missed the 2026-02-27 seed entries that had no URL set.
       - Title-only misses when the title was slightly rewritten.
     """
-    api_url = f"https://api.notion.com/v1/databases/{NOTION_DB}/query"
-    headers = {
-        'Authorization': f'Bearer {NOTION_TOKEN}',
-        'Notion-Version': '2022-06-28',
-        'Content-Type': 'application/json'
-    }
-
     # (a) URL match — ONLY when we actually have a URL/arxiv id to match on.
     # A blank value here is catastrophic: Notion's `url equals ""` matches
     # EVERY page (returns a full 100-row page), so `results[0]` would be an
@@ -174,11 +171,9 @@ def _find_existing_page(paper_url, title=None):
             {"property": "Paper URL", "url": {"contains": arxiv_id}} if arxiv_id
             else {"property": "Paper URL", "url": {"equals": paper_url}}
         )
-        req = urllib.request.Request(api_url, data=json.dumps({"filter": url_filter}).encode(), headers=headers)
-        with urllib.request.urlopen(req) as response:
-            results = json.loads(response.read()).get('results', [])
-            if results:
-                return results[0]
+        results = notion_api.query(NOTION_DB, NEWEST_FIRST, url_filter, limit=1)
+        if results:
+            return results[0]
 
     # (b) Title match — use a distinctive prefix/substring to stay within
     # Notion's `contains` semantics (case-insensitive, whitespace-tolerant).
@@ -190,17 +185,16 @@ def _find_existing_page(paper_url, title=None):
         probe = probe[:60]
         if len(probe) >= 8:
             title_filter = {"property": "Paper Pages", "title": {"contains": probe}}
-            req = urllib.request.Request(api_url, data=json.dumps({"filter": title_filter}).encode(), headers=headers)
-            with urllib.request.urlopen(req) as response:
-                for p in json.loads(response.read()).get('results', []):
-                    # Confirm via normalized title match (avoid partial false hits)
-                    for v in p["properties"].values():
-                        if v.get("type") == "title":
-                            existing = _normalize_title(
-                                "".join(r["plain_text"] for r in v["title"])
-                            )
-                            if existing == stem or stem in existing or existing in stem:
-                                return p
+            for p in notion_api.query(NOTION_DB, NEWEST_FIRST, title_filter):
+                # Confirm via normalized title match (avoid partial false hits)
+                for v in p["properties"].values():
+                    if v.get("type") == "title":
+                        existing = _normalize_title(
+                            "".join(r["plain_text"] for r in v["title"])
+                        )
+                        if (existing == stem or stem in existing
+                                or existing in stem):
+                            return p
     return None
 
 
@@ -274,10 +268,8 @@ def classify_translation(blocks: list) -> str:
 
 def read_blocks(page_id):
     """The page's top-level blocks, or None when they cannot be read."""
-    import notion_api
-    import verify_sections as vs
     try:
-        return vs.fetch_blocks(page_id)
+        return notion_api.children(page_id)
     except notion_api.NotionError:
         return None
 
@@ -372,17 +364,12 @@ def clear_unprocessed(page_id) -> dict:
     to put the reference list back on a page older than its usual one-week window
     (`was_cleared`).
     """
-    import http.client
-    import notion_api
     import page_kind
-    import verify_sections as vs
-    from translate_fulltext import notion
     try:
-        if not page_kind.is_paper(notion("GET", f"/pages/{page_id}")):
+        if not page_kind.is_paper(notion_api.page(page_id)):
             return {"refused": "not a paper page"}
-        plan = plan_clear(vs.fetch_blocks(page_id), _me_id())
-    except (RuntimeError, OSError, ValueError, http.client.HTTPException,
-            notion_api.NotionError) as e:
+        plan = plan_clear(notion_api.children(page_id), _me_id())
+    except notion_api.NotionError as e:
         return {"refused": f"page unreadable: {e}"[:200]}
     if "refused" in plan:
         return plan
@@ -398,11 +385,10 @@ def clear_unprocessed(page_id) -> dict:
         return {"refused": f"cannot record the ids first: {e}"[:200]}
     for bid in plan["ids"]:
         try:
-            notion("PATCH", f"/blocks/{bid}", {"archived": True})
+            notion_api.archive_block(bid)
             rep["archived"] += 1
-        except (RuntimeError, OSError, ValueError, http.client.HTTPException) as e:
+        except notion_api.NotionError as e:
             rep.setdefault("failed", []).append(f"{bid}: {e}"[:160])
-        time.sleep(0.34)
     return rep
 
 
@@ -506,14 +492,6 @@ def add_to_notion(paper, areas, labs, venue_field):
     3-5x within a single minute, because a
     query right after POST didn't yet see the new page).
     """
-    url = "https://api.notion.com/v1/pages"
-
-    headers = {
-        'Authorization': f'Bearer {NOTION_TOKEN}',
-        'Notion-Version': '2022-06-28',
-        'Content-Type': 'application/json'
-    }
-
     # Get paper URL
     if paper.get('externalIds', {}).get('ArXiv'):
         paper_url = f"https://arxiv.org/abs/{paper['externalIds']['ArXiv']}"
@@ -570,14 +548,7 @@ def add_to_notion(paper, areas, labs, venue_field):
     if venue_field:
         properties["Journal, Conference"] = {"select": {"name": venue_field}}
 
-    body = json.dumps({
-        "parent": {"database_id": NOTION_DB},
-        "properties": properties
-    })
-
-    req = urllib.request.Request(url, data=body.encode(), headers=headers)
-    with urllib.request.urlopen(req) as response:
-        result = json.loads(response.read())
+    result = notion_api.create_page({"database_id": NOTION_DB}, properties)
     if key: _ADDED_THIS_SESSION.add(key)
     return result
 
@@ -595,39 +566,6 @@ def add_to_notion(paper, areas, labs, venue_field):
 # blocks), backfills a missing URL onto the keeper, and archives the rest.
 # Archived pages go to Notion trash (30-day recovery), so this is reversible.
 # ---------------------------------------------------------------------------
-_HTTP_TIMEOUT = 30  # Notion occasionally stalls mid-request; never block forever.
-
-
-def _notion_headers():
-    return {
-        'Authorization': f'Bearer {NOTION_TOKEN}',
-        'Notion-Version': '2022-06-28',
-        'Content-Type': 'application/json',
-    }
-
-
-def _query_all_pages():
-    """Return every page in the DB. The explicit `sorts` is REQUIRED: without
-    it Notion caps larger DBs at ~300 rows and still reports has_more=false."""
-    api_url = f"https://api.notion.com/v1/databases/{NOTION_DB}/query"
-    pages, cursor = [], None
-    while True:
-        body = {
-            "sorts": [{"timestamp": "created_time", "direction": "ascending"}],
-            "page_size": 100,
-        }
-        if cursor:
-            body["start_cursor"] = cursor
-        req = urllib.request.Request(api_url, data=json.dumps(body).encode(), headers=_notion_headers())
-        with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT) as r:
-            d = json.loads(r.read())
-        pages.extend(d.get("results", []))
-        if not d.get("has_more"):
-            break
-        cursor = d.get("next_cursor")
-    return pages
-
-
 def _page_title(page):
     for v in page.get("properties", {}).values():
         if v.get("type") == "title":
@@ -642,54 +580,21 @@ def _page_url(page):
     return ""
 
 
-def _block_count(page_id):
-    """Number of top-level child blocks — a proxy for how much content a page
-    holds, used to pick which duplicate to keep."""
-    api = f"https://api.notion.com/v1/blocks/{page_id}/children?page_size=100"
-    total, cursor = 0, None
-    while True:
-        u = api + (f"&start_cursor={cursor}" if cursor else "")
-        req = urllib.request.Request(u, headers=_notion_headers())
-        with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT) as r:
-            d = json.loads(r.read())
-        total += len(d.get("results", []))
-        if not d.get("has_more"):
-            break
-        cursor = d.get("next_cursor")
-    return total
-
-
 def _page_text_len(page_id) -> int:
-    """Characters of PROSE on a page — images excluded.
-
-    `_block_count` counts blocks, and an image is a block. That makes a page's
-    rank depend on how many pictures it carries: a page holding 5,278 re-injected
-    figure copies and not one word outranks a fully translated one. Content is
-    text; pictures are placed from the Paper URL alone and prove nothing.
-    """
-    api = f"https://api.notion.com/v1/blocks/{page_id}/children?page_size=100"
-    chars, cursor = 0, None
-    try:
-        while True:
-            u = api + (f"&start_cursor={cursor}" if cursor else "")
-            req = urllib.request.Request(u, headers=_notion_headers())
-            with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT) as r:
-                d = json.loads(r.read())
-            for b in d.get("results", []):
-                t = b.get("type")
-                if t == "image":
-                    continue
-                payload = b.get(t) or {}
-                if isinstance(payload, dict):
-                    chars += sum(len(x.get("plain_text", ""))
-                                 for x in payload.get("rich_text", []))
-                    if t == "equation":
-                        chars += len(payload.get("expression") or "")
-            if not d.get("has_more"):
-                return chars
-            cursor = d.get("next_cursor")
-    except Exception:
-        return chars
+    """Characters of prose on a page: the rich text and equations of its
+    top-level blocks, images excluded."""
+    chars = 0
+    for b in notion_api.children(page_id):
+        t = b.get("type")
+        if t == "image":
+            continue
+        payload = b.get(t) or {}
+        if isinstance(payload, dict):
+            chars += sum(len(x.get("plain_text", ""))
+                         for x in payload.get("rich_text", []))
+            if t == "equation":
+                chars += len(payload.get("expression") or "")
+    return chars
 
 
 _BOT_ID = []
@@ -699,13 +604,10 @@ def _me_id():
     """This integration's own user id, so its edits can be told from a person's."""
     if not _BOT_ID:
         try:
-            req = urllib.request.Request("https://api.notion.com/v1/users/me",
-                                         headers=_notion_headers())
-            with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT) as r:
-                # The integration's own user id is the TOP-LEVEL `id`; `bot.owner`
-                # is the human who installed it, which is not what we compare to.
-                _BOT_ID.append(json.loads(r.read()).get("id"))
-        except Exception:
+            # `id` is the integration's own user; `bot.owner` is the person
+            # who installed it.
+            _BOT_ID.append(notion_api.me()["id"])
+        except notion_api.NotionError:
             _BOT_ID.append(None)
     return _BOT_ID[0]
 
@@ -778,35 +680,33 @@ def _group_by_identity(pages):
     return out
 
 
-def _patch_page(page_id, payload):
-    api = f"https://api.notion.com/v1/pages/{page_id}"
-    req = urllib.request.Request(api, data=json.dumps(payload).encode(),
-                                 headers=_notion_headers(), method="PATCH")
-    with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT) as r:
-        return json.loads(r.read())
-
-
 def dedupe_notion(dry_run=False):
     """Find duplicate paper pages and archive all but the richest per group."""
-    if not NOTION_TOKEN or not NOTION_DB:
+    if not os.environ.get(notion_api.TOKEN_VAR) or not NOTION_DB:
         print("ERROR missing NOTION_TOKEN/NOTION_RESEARCH_DB", file=sys.stderr)
         sys.exit(2)
-    pages = _query_all_pages()
+    pages = notion_api.query(NOTION_DB, OLDEST_FIRST)
     groups = _group_by_identity(pages)
     dup_groups = {k: v for k, v in groups.items() if len(v) > 1}
     if not dup_groups:
         print(f"OK no duplicates among {len(pages)} pages")
         return
     total_archived = 0
-    for k, grp in dup_groups.items():
+
+    def heal_group(k, grp):
+        """Archives the stubs of the duplicate group `grp`, keyed `k`, after
+        reading the text of each of its pages, and of each stub again just
+        before its archive."""
+        nonlocal total_archived
+        text = {p["id"]: _page_text_len(p["id"]) for p in grp}
         # Keep the richest page (most blocks), tie-broken by most-recent edit.
         ranked = sorted(
             grp,
-            key=lambda p: (_page_text_len(p["id"]), p.get("last_edited_time", "")),
+            key=lambda p: (text[p["id"]], p.get("last_edited_time", "")),
             reverse=True,
         )
         keeper, losers = ranked[0], ranked[1:]
-        keeper_text = _page_text_len(keeper["id"])
+        keeper_text = text[keeper["id"]]
         title = _page_title(keeper)[:60]
         # Backfill a missing URL onto the keeper from a loser that has one.
         if not _page_url(keeper):
@@ -815,7 +715,8 @@ def dedupe_notion(dry_run=False):
                 if lu:
                     print(f"BACKFILL-URL keep={keeper['id']} url={lu}")
                     if not dry_run:
-                        _patch_page(keeper["id"], {"properties": {"Paper URL": {"url": lu}}})
+                        notion_api.update_page(keeper["id"],
+                                               {"Paper URL": {"url": lu}})
                     break
         for l in losers:
             # Two refusals. Archiving is destructive and this healer exists to clear
@@ -840,10 +741,20 @@ def dedupe_notion(dry_run=False):
             print(f"{'WOULD-ARCHIVE' if dry_run else 'ARCHIVE'} dup={l['id']} "
                   f"keep={keeper['id']} key={k} title={title!r}")
             if not dry_run:
-                _patch_page(l["id"], {"archived": True})
+                notion_api.archive_page(l["id"])
             total_archived += 1
+
+    failed = 0
+    for k, grp in dup_groups.items():
+        try:
+            heal_group(k, grp)
+        except notion_api.NotionError as e:
+            failed += 1
+            print(f"FAILED key={k}: {e}", file=sys.stderr)
     print(f"{'DRY-RUN ' if dry_run else ''}done: {len(dup_groups)} duplicate "
           f"group(s), {total_archived} page(s) {'would be ' if dry_run else ''}archived")
+    if failed:
+        sys.exit(1)
 
 
 def get_paper_url(paper):
@@ -953,7 +864,6 @@ def fetch_papers(config, max_researchers=None, researcher_names=None):
 
             paper['paper_url'] = paper_url
             new_papers.append(paper)
-            time.sleep(0.3)  # Rate limiting for Notion API
 
         except Exception as e:
             print(f"  Error checking paper: {e}", file=sys.stderr)
@@ -1047,7 +957,6 @@ def backfill_papers(config, max_researchers=None, researcher_names=None, limit=1
                 continue
             paper['paper_url'] = paper_url
             new_papers.append(paper)
-            time.sleep(0.3)
         except Exception as e:
             print(f"  Error checking paper: {e}", file=sys.stderr)
 
@@ -1193,7 +1102,6 @@ def main():
             })
 
             print(f"  ✓ Added: {paper['title'][:60]}...", file=sys.stderr)
-            time.sleep(0.5)
 
         except Exception as e:
             print(f"  ✗ Error adding paper: {e}", file=sys.stderr)

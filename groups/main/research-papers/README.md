@@ -250,10 +250,7 @@ nothing reads the budget.
 A script reaches Notion through `notion_api` (standard library only) by naming
 an operation; it builds no request and never sleeps between requests, but for
 the upload helper: `notion_upload.upload_image` tries a file's upload (start
-and file send) up to four times and waits 2 s after each failed try. Scripts
-not yet moved still use the shared writer `translate_fulltext.notion` and
-`notion_retry`, and read pages through `verify_sections.fetch_blocks`, which
-sends through the client; a moved script calls none of them.
+and file send) up to four times and waits 2 s after each failed try.
 The token is read from `NOTION_TOKEN` at each send (missing: `RuntimeError`
 naming it), and by `token()`, which a script calls to end before its first
 page; the API version is `notion_api.VERSION`, `2022-06-28`.
@@ -262,7 +259,7 @@ page; the API version is `notion_api.VERSION`, `2022-06-28`.
 |---|---|
 | `children(block_id)`: every child of a page or block, read to the end | yes |
 | `block(block_id)`, `page(page_id)`, `me()` | yes |
-| `query(database_id, sorts, filter=None)`: every page, read to the end | yes |
+| `query(database_id, sorts, filter=None, limit=None)`: every page, read to the end, or the first `limit` | yes |
 | `update_block(block_id, fields)`, `archive_block(block_id)`, `delete_block(block_id)` | yes |
 | `update_page(page_id, properties)`, `archive_page(page_id)` | yes |
 | `append(parent_id, children, after=None)`: returns the blocks created | no |
@@ -303,6 +300,11 @@ page; the API version is `notion_api.VERSION`, `2022-06-28`.
   request, each request after the last block the one before created. It can
   carry children two levels below each appended block (a callout holding a
   toggle holding its blocks).
+- **A body** is sent as UTF-8 JSON without ASCII escapes, but for a lone
+  surrogate, sent as its JSON escape, under
+  `Content-Type: application/json`; measured, Notion takes it and the text
+  reads back equal (Hangul, symbols, a letter outside the BMP). The client
+  does not check a request's size.
 
 What Notion answered at `2022-06-28`:
 
@@ -333,6 +335,22 @@ What Notion answered at `2022-06-28`:
   read back as one span of 3,000): a block can read back with fewer rich-text
   elements than were written, and with a span longer than a write takes, so
   compare text, not span counts.
+- **A query, measured** (not in the fixture): a title `contains`, a URL
+  `contains` and a URL `equals` filter ignore case; a filter on a property
+  the database lacks is refused (400 `validation_error`, `Could not find
+  property with name or id: <name>`); no archived row is returned; a
+  `page_size` below the row count answers that many, with `has_more` true and
+  a cursor; with no sort, rows come newest-created first, filtered or not and
+  at a `page_size` of 1; a `created_time` sort orders rows created seconds
+  apart within one minute.
+
+### A paper whose page create got no answer
+
+`collect_papers.py --add-paper` sends its page create once. When the create
+gets no answer (`OutcomeUnknown`), it prints `ERROR notion-call ...` and exits
+1, and the page may exist all the same: the next `--add-paper` or `--status`
+finds it once Notion's query index holds it. A run before then creates a
+second page, which `--dedupe` on the healer's timer archives.
 
 ### A reference list cut short
 
@@ -353,8 +371,9 @@ again; the healer prints a removal without a completion.
 that answers each request as Notion does, so the client's retry, paging,
 batching and spacing run for real above it. The `in_memory_page` fixture
 (`tests/conftest.py`) installs one, skips the client's waits and the upload
-helper's, sets a stand-in `NOTION_TOKEN`, and marks each file `notion_upload.send_file` sends as taken
-by its upload, unread:
+helper's, sets a stand-in `NOTION_TOKEN`, marks each file `notion_upload.send_file` sends as taken
+by its upload, unread (unless `page.refuse_files(matches)` accepts its path:
+then the send answers `failed`), and clears intake's cached integration id:
 
 ```python
 def test_a_repair_drops_the_second_block(in_memory_page):
@@ -366,7 +385,9 @@ def test_a_repair_drops_the_second_block(in_memory_page):
 The page's blocks are given as Notion takes them in a write, nested children
 inside the type object (`{"toggle": {"rich_text": [...], "children": [...]}}`);
 `para`, `text`, `plain` and `texts` are helpers of `tests/in_memory_page.py`,
-beside `InMemoryPage`.
+beside `InMemoryPage`; `BOT_ID` there is the integration's own user id on every
+page, the creator of whatever the page holds unless a block says otherwise, and
+`paper_row(url)` the properties of a paper's row with that `Paper URL`.
 A block given with its own `id` is held as Notion reads it, of any kind (a
 `column_list`, a `table`, a bookmark, an image hosted as a `file`), its nested
 children inside the type object too; `in_memory_page(blocks, properties=...)`
@@ -378,7 +399,8 @@ read such content.
 - `page.fail_next(kind, applied=False)` makes the next request fail as
   `"rate_limit"` (429 with a stated wait, never applied), `"server_error"`
   (503), `"dropped"` (no answer), `"conflict"` (409 `conflict_error`, never
-  applied) or `"not_found"` (404 `object_not_found`, never applied);
+  applied), `"not_found"` (404 `object_not_found`, never applied) or
+  `"validation_error"` (400 `validation_error`, never applied);
   `applied=True` applies it first.
   `page.fail_next_append(kind, applied=False)` fails the next append alike, and
   `page.fail_when(kind, matches, applied=False)` the first request
@@ -387,6 +409,9 @@ read such content.
   that order, a request meeting the first that accepts it. An `append` failed
   so raises
   `OutcomeUnknown`, with its blocks absent or present.
+- `page.meanwhile(matches, change)` makes `change()`, another writer's edit
+  (through `notion_api`), just before answering the first request
+  `matches(method, path)` accepts.
 - It refuses as Notion does, with `Refused`: the limits above, a page
   updated through the blocks endpoint, a write to an archived block or page,
   an `after` that is not a child, an image whose upload was never sent
@@ -394,8 +419,8 @@ read such content.
   `expression` (``body.children[0].equation.expression should be defined,
   instead was `undefined`.``; an empty one is taken), an inline equation
   whose expression is empty (``...rich_text[0].equation.expression should be
-  populated, instead was `""`.``), an unknown property; an unknown
-  id and the children of an archived page are 404 `object_not_found`. An
+  populated, instead was `""`.``), an unknown property, a query filter on a
+  property the database lacks; an unknown id and the children of an archived page are 404 `object_not_found`. An
   unarchive raises `NotImplementedError`.
 - It takes an id with or without dashes, in a path and in a body, as Notion
   does, and answers it with dashes.
@@ -403,8 +428,8 @@ read such content.
   quotes, toggles, callouts, code, equations, dividers and images (uploaded
   or external) with child pages and databases; title, rich text, URL, number,
   select and multi-select properties; a filter on a created or edited time
-  `on_or_after` or on a URL property's `contains` (ignoring case), and sorts
-  by those times. Any other
+  `on_or_after`, on a URL property's `contains` or `equals` or on a title's
+  `contains` (each ignoring case), and sorts by those times. Any other
   write, or a write to a held block or property of another kind, raises
   `NotImplementedError`: extend `InMemoryPage`, and keep
   `tests/test_notion_probe.py` green, which replays the probe on the page and
@@ -420,9 +445,9 @@ read such content.
   above, a row created and updated; a query filtered on `last_edited_time`
   `on_or_after` and sorted by it; a text of 2,001 characters, 101 spans and
   an inline equation of 2,001 characters refused; an equation block of 1,001
-  characters taken; the page archived. The URL filter ignoring case and the
-  two equation refusals above were measured against Notion; they are not in
-  the fixture.
+  characters taken; the page archived. The query facts and the two equation
+  refusals above were measured against Notion; they are not in the
+  fixture.
 - It cannot show what Notion does outside the fixture, the status codes and
   timing Notion really produces, or rate limiting across processes.
 

@@ -19,16 +19,14 @@ import time
 import pytest
 
 import collect_papers as cp
-import extract_paper_figures as ef
 import extract_pdf_media as epm
-from in_memory_page import para, text, texts
+from in_memory_page import BOT_ID, paper_row, para, text, texts
 import link_references as lr
 import notion_api
-import translate_fulltext
 import verify_sections as vs
 
 
-BOT = {"object": "user", "id": "bot-1"}
+BOT = {"object": "user", "id": BOT_ID}
 ME = BOT["id"]
 PERSON = {"object": "user", "id": "person-1"}
 
@@ -186,11 +184,8 @@ class TestWhatTheStatusSays:
 class TestClearingAPage:
 
     def test_a_page_whose_blocks_cannot_be_read_is_refused_and_kept(
-            self, in_memory_page, monkeypatch):
+            self, in_memory_page):
         page = in_memory_page([para(text("본문"))])
-        monkeypatch.setattr(translate_fulltext, "notion",
-                            lambda method, path, body=None: notion_api.page(
-                                path.rpartition("/")[2]))
         page.fail_when("conflict", lambda method, path: path.startswith(
             f"/blocks/{page.page_id}/children"))
         rep = cp.clear_unprocessed(page.page_id)
@@ -198,10 +193,10 @@ class TestClearingAPage:
         assert texts(notion_api.children(page.page_id)) == ["본문"]
 
 
-def audit(monkeypatch, capsys, blocks):
-    monkeypatch.setattr(vs, "fetch_blocks", lambda _: blocks)
-    monkeypatch.setattr(vs, "page_title", lambda _: "a paper")
-    monkeypatch.setattr(sys, "argv", ["verify_sections.py", "--page", "p", "--json"])
+def audit(in_memory_page, monkeypatch, capsys, blocks):
+    page = in_memory_page(blocks)
+    monkeypatch.setattr(
+        sys, "argv", ["verify_sections.py", "--page", page.page_id, "--json"])
     vs.main()
     return {f["type"] for f in json.loads(capsys.readouterr().out)["findings"]}
 
@@ -225,16 +220,18 @@ class TestTheAuditAgrees:
         assert chars[0] < vs.PARTIAL_MAX_CHARS <= chars[1]
 
     def test_a_page_with_sections_is_flagged_exactly_when_the_status_says_partial(
-            self, monkeypatch, capsys):
+            self, in_memory_page, monkeypatch, capsys):
         for blocks in EDGES:
-            flagged = "SKIPPED_TRANSLATION" in audit(monkeypatch, capsys, blocks)
+            flagged = "SKIPPED_TRANSLATION" in audit(
+                in_memory_page, monkeypatch, capsys, blocks)
             assert flagged == (cp.classify_translation(blocks) == "PARTIAL")
 
     def test_every_page_with_no_headings_the_status_calls_partial_is_flagged(
-            self, monkeypatch, capsys):
+            self, in_memory_page, monkeypatch, capsys):
         blocks = [block("p", "paragraph", SENTENCE * 40)] + [image(f"i{k}") for k in range(5)]
         assert cp.classify_translation(blocks) == "PARTIAL"
-        assert "SKIPPED_TRANSLATION" in audit(monkeypatch, capsys, blocks)
+        assert "SKIPPED_TRANSLATION" in audit(
+            in_memory_page, monkeypatch, capsys, blocks)
 
 
 class TestWhatIsCleared:
@@ -317,43 +314,35 @@ class TestTheListWaitsForTheText:
     reference list must not be placed on it in that time."""
 
     def test_a_page_with_no_body_is_deferred_before_any_source_is_fetched(
-            self, monkeypatch, in_memory_page):
-        page = in_memory_page(IMAGES_ONLY)
-
-        def no_network(*_):
-            raise AssertionError("fetched the source for a page with no body")
-        monkeypatch.setattr(ef, "arxiv_id_from_page", no_network)
+            self, in_memory_page):
+        page = in_memory_page(IMAGES_ONLY, paper_row(None))
+        page.fail_when("conflict", lambda method, path: (method, path) == (
+            "GET", f"/pages/{page.page_id}"))
         assert lr.link_page(page.page_id, apply=True)["deferred"]
 
     def test_a_page_holding_only_the_opening_is_deferred_too(
-            self, monkeypatch, in_memory_page):
+            self, in_memory_page):
         # A thousand characters is not the paper: an upload that pauses after its
         # first sections already has them, and a list placed then ends up above
         # the rest of the text.
-        page = in_memory_page(STUB)
-        monkeypatch.setattr(ef, "arxiv_id_from_page", lambda _: None)
+        page = in_memory_page(STUB, paper_row(None))
         assert lr.link_page(page.page_id, apply=True)["deferred"]
 
     def test_a_fresh_page_with_its_first_few_hundred_characters_is_deferred(
-            self, monkeypatch, in_memory_page):
+            self, in_memory_page):
         # No figures are placed yet at that point, so the fragment rule cannot fire:
         # the body bar is what holds the list back.
-        held = in_memory_page(page(sections=2, chars=350))
-        monkeypatch.setattr(ef, "arxiv_id_from_page", lambda _: None)
+        held = in_memory_page(page(sections=2, chars=350), paper_row(None))
         assert lr.link_page(held.page_id, apply=True)["deferred"]
 
-    def test_a_translated_page_is_not_deferred(self, monkeypatch,
-                                               in_memory_page):
-        page = in_memory_page(DONE)
-        monkeypatch.setattr(ef, "arxiv_id_from_page", lambda _: None)
+    def test_a_translated_page_is_not_deferred(self, in_memory_page):
+        page = in_memory_page(DONE, paper_row(None))
         assert "deferred" not in lr.link_page(page.page_id, apply=False)
 
-    def test_relinking_an_existing_list_is_not_deferred(self, monkeypatch,
-                                                        in_memory_page):
+    def test_relinking_an_existing_list_is_not_deferred(self, in_memory_page):
         # Relinking adds no list, so it has nothing to wait for — even on a page
         # that does not read as finished.
-        page = in_memory_page(STUB + references())
-        monkeypatch.setattr(ef, "arxiv_id_from_page", lambda _: None)
+        page = in_memory_page(STUB + references(), paper_row(None))
         assert "deferred" not in lr.link_page(page.page_id, apply=False,
                                               relink=True)
 
@@ -377,7 +366,6 @@ class TestAClearedPageGetsItsListBack:
              ).write_text("{}")
         monkeypatch.setattr(lr, "link_page",
                             lambda pid, apply=False, blocks=None: {"linked": pid})
-        monkeypatch.setattr(cp, "_me_id", lambda: ME)
         return lr.heal_references(page.page_id, created_time=OLD_PAGE)
 
     def test_an_old_page_cleared_this_week_is_healed_like_a_new_one(

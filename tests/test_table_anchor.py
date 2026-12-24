@@ -19,9 +19,9 @@ import extract_paper_figures as ef
 import extract_paper_tables as et
 import notion_api
 import notion_upload
-from in_memory_page import layout, uploaded_as
+from in_memory_page import BOT_ID, layout, uploaded_as
 
-ME = "integration-user"
+ME = BOT_ID
 PERSON = "a-person"
 
 
@@ -853,7 +853,6 @@ class TestAnAppliedRelocation:
     HTML = "".join(table_html(t["id"], t["caption"]) for t in SOURCE[:3])
 
     def relocate(self, in_memory_page, monkeypatch):
-        import collect_papers
         import heal_paper_pages
 
         blocks = page(
@@ -862,7 +861,6 @@ class TestAnAppliedRelocation:
             heading("h3", "3 Experiments (실험)"),
             para("p3", "결과는 Table 2와 Table 3에 있다."), img("i3", "Table 3: Ablation."))
         monkeypatch.setattr(heal_paper_pages, "_skipped_pages", set)
-        monkeypatch.setattr(collect_papers, "_me_id", lambda: ME)
         monkeypatch.setattr(ef, "fetch_html", lambda _a: (self.HTML, "stub"))
         monkeypatch.setattr(ef, "upload_image_from_url",
                             lambda url: notion_upload.upload_image(url.split("?")[0]))

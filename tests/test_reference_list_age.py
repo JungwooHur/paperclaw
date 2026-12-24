@@ -17,9 +17,10 @@ import pytest
 
 import collect_papers as cp
 import link_references as lr
+from in_memory_page import BOT_ID
 import notion_api
 
-BOT = {"object": "user", "id": "bot-1"}
+BOT = {"object": "user", "id": BOT_ID}
 PERSON = {"object": "user", "id": "person-1"}
 NOW = datetime.datetime.now(datetime.timezone.utc)
 
@@ -69,7 +70,6 @@ class Heal:
         monkeypatch.setattr(cp, "CLEARED_DIR", str(tmp_path))
         if cleared:
             (tmp_path / "abc123-1700000000.json").write_text("{}")
-        monkeypatch.setattr(cp, "_me_id", lambda: BOT["id"])
 
         def link(pid, apply=False, blocks=None):
             self.linked = {"blocks": blocks}
@@ -173,7 +173,9 @@ class TestAnOldTranslationStaysSkipped:
             self, monkeypatch, tmp_path, in_memory_page):
         blocks = [heading("h1", 0)]
         heal = Heal(monkeypatch, tmp_path, in_memory_page, blocks)
-        monkeypatch.setattr(cp, "_me_id", lambda: None)
+        for _ in range(notion_api.MAX_SENDS):
+            heal.page.fail_when("server_error",
+                                lambda method, path: path == "/users/me")
         assert "skipped" in heal.run(OLD_ROW)
 
 
