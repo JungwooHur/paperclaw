@@ -96,14 +96,15 @@ class TestASourceIsReadByWhatItIs:
         with pytest.raises(FileNotFoundError, match="missing.pdf"):
             vs.load_source_text(str(tmp_path / "missing.pdf"), None)
 
-    def test_the_audit_does_not_run_on_a_source_it_could_not_read(self, monkeypatch):
+    def test_the_audit_does_not_run_on_a_source_it_could_not_read(
+            self, in_memory_page, monkeypatch):
         serve(monkeypatch, error=urllib.error.URLError("timed out"))
         blocks = [{"id": "h", "type": "heading_2",
                    "heading_2": {"rich_text": [{"plain_text": "1 Introduction (서론)"}]}}]
-        monkeypatch.setattr(vs, "fetch_blocks", lambda page: blocks)
-        monkeypatch.setattr(vs, "page_title", lambda page: "a paper")
-        monkeypatch.setattr("sys.argv", ["verify_sections.py", "--page", "p",
-                                         "--source", URL, "--json"])
+        page = in_memory_page(blocks)
+        monkeypatch.setattr("sys.argv", [
+            "verify_sections.py", "--page", page.page_id, "--source", URL,
+            "--json"])
         with pytest.raises(OSError, match="timed out"):
             vs.main()
 

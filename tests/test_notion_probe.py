@@ -148,31 +148,13 @@ def lost(upload):
     raise RuntimeError("the upload failed")
 
 
-class RefusingArchives:
-    """A transport that refuses every page archive and passes the rest on."""
-
-    def __init__(self, inner):
-        self.inner = inner
-
-    def send(self, method, path, body):
-        if method == "PATCH" and path.startswith("/pages/") and (
-                body == {"archived": True}):
-            raise notion_api.Refused(f"{method} {path}", 400,
-                                     "validation_error", "archive refused")
-        return self.inner.send(method, path, body)
+def page_writes(method, path):
+    """Whether `method path` writes a page."""
+    return method == "PATCH" and path.startswith("/pages/")
 
 
-class LosingCreatedPages:
-    """A transport that creates a page and loses the answer."""
-
-    def __init__(self, inner):
-        self.inner = inner
-
-    def send(self, method, path, body):
-        answer = self.inner.send(method, path, body)
-        if (method, path) == ("POST", "/pages"):
-            raise notion_api.NoResponse(f"{method} {path}: no response")
-        return answer
+def creates(method, path):
+    return (method, path) == ("POST", "/pages")
 
 
 class FailingASecondArchive:
@@ -232,18 +214,25 @@ class TestCleaningUp:
         assert scratch_children(page) == []
 
     def test_a_failed_cleanup_is_reported_beside_the_step_s_failure(
-            self, replay, monkeypatch):
-        page, recorder = replay
-        monkeypatch.setattr(notion_api, "transport", RefusingArchives(recorder))
+            self, replay):
+        page, _ = replay
+        page.fail_when("validation_error", page_writes)
         with pytest.raises(RuntimeError, match="the upload failed") as err:
             probe.run(page.page_id, lost)
-        assert any("archive refused" in note for note in err.value.__notes__)
+        assert any("HTTP 400 validation_error" in note
+                   for note in err.value.__notes__)
 
-    def test_a_cleanup_that_fails_alone_is_the_failure(
-            self, replay, monkeypatch):
-        page, recorder = replay
-        monkeypatch.setattr(notion_api, "transport", RefusingArchives(recorder))
-        with pytest.raises(notion_api.Refused, match="archive refused"):
+    def test_a_cleanup_that_fails_alone_is_the_failure(self, replay):
+        page, _ = replay
+
+        def own_page_archive(method, path):
+            """Whether `method path` writes the probe's page, the one page it
+            makes under a page rather than in a database."""
+            return page_writes(method, path) and (
+                page.send("GET", path, None)["parent"]["type"] == "page_id")
+        page.fail_when("validation_error", own_page_archive)
+        with pytest.raises(notion_api.Refused,
+                           match="HTTP 400 validation_error"):
             probe.run(page.page_id, finish(page))
 
 
@@ -252,20 +241,21 @@ class TestReportingAFailure:
     def test_a_step_s_failure_is_printed_with_the_cleanup_s_beside_it(
             self, in_memory_page, monkeypatch, tmp_path):
         page = in_memory_page()
-        monkeypatch.setattr(notion_api, "Http", lambda: RefusingArchives(page))
+        page.fail_when("validation_error", page_writes)
+        monkeypatch.setattr(notion_api, "Http", lambda: page)
         monkeypatch.setattr(probe, "_send_png", lost)
         out = tmp_path / "fixture.json"
         with pytest.raises(SystemExit) as err:
             probe.main(["--page", page.page_id, "--out", str(out)])
         assert "the upload failed" in str(err.value)
-        assert "archive refused" in str(err.value)
+        assert "HTTP 400 validation_error" in str(err.value)
         assert not out.exists()
 
     def test_a_page_created_with_no_answer_is_said_to_maybe_remain(
             self, in_memory_page, monkeypatch, tmp_path):
         page = in_memory_page()
-        monkeypatch.setattr(notion_api, "Http",
-                            lambda: LosingCreatedPages(page))
+        page.fail_when("dropped", creates, applied=True)
+        monkeypatch.setattr(notion_api, "Http", lambda: page)
         with pytest.raises(SystemExit) as err:
             probe.main(["--page", page.page_id,
                         "--out", str(tmp_path / "f.json")])

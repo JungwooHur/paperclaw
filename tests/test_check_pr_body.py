@@ -5,14 +5,18 @@ It used to pipe the body to `check-sensitive.sh --msg /dev/stdin`, which exits
 These tests pin that each of its three checks fires, and that a report carries
 labels, never the text it found.
 """
-import io
+import datetime
 import json
 import os
 import stat
 import subprocess
 
+import pytest
+
+import in_memory_page as memory
 from leak_helpers import (SCRIPTS, apply_env, clean_env, known_value,
                           load_script, pattern_secret)
+import notion_api
 
 CLI = ["python3", os.path.join(SCRIPTS, "check-pr-body.py")]
 TITLE = "Adaptive Widget Calibration Under Drift"
@@ -155,31 +159,81 @@ def test_short_text_needs_no_oracle(tmp_path, monkeypatch):
     assert cpb.could_hold_a_title(TITLE)
 
 
-def _title_problems(tmp_path, monkeypatch, heading, body):
+@pytest.fixture
+def papers(in_memory_page, monkeypatch):
+    """`add(heading, hours_ago)`: a row of an in-memory research database
+    holding one heading, last edited `hours_ago` hours ago."""
+    page = in_memory_page()
+    db = page.send("POST", "/databases", {
+        "parent": {"type": "page_id", "page_id": page.page_id},
+        "title": [memory.text("papers")],
+        "properties": {"Name": {"title": {}}}})
+
+    def add(heading, hours_ago=0):
+        moment = (datetime.datetime.now(datetime.timezone.utc)
+                  - datetime.timedelta(hours=hours_ago))
+        with monkeypatch.context() as clock:
+            clock.setattr(memory, "_now", lambda: moment)
+            return notion_api.create_page(
+                {"database_id": db["id"]},
+                {"Name": {"title": [memory.text("a paper")]}},
+                [memory.heading(heading, 2)])["id"]
+
+    add.page, add.db_id = page, db["id"]
+    return add
+
+
+def _gate(tmp_path, monkeypatch, papers):
+    return _scanner(tmp_path, monkeypatch, NOTION_TOKEN="fake-token-123456",
+                    NOTION_RESEARCH_DB=papers.db_id)
+
+
+def _title_problems(tmp_path, monkeypatch, papers, heading, body):
     """`scan`'s findings on `body` with `heading` the one page heading."""
-    cpb = _scanner(tmp_path, monkeypatch, NOTION_TOKEN="fake-token-123456",
-                   NOTION_RESEARCH_DB="fake-db-1")
-    import verify_sections
-    query = json.dumps({"results": [{"id": "page-1"}]}).encode()
-    monkeypatch.setattr(cpb.urllib.request, "urlopen",
-                        lambda req, timeout: io.BytesIO(query))
-    monkeypatch.setattr(verify_sections, "fetch_blocks", lambda page_id: [
-        {"type": "heading_2",
-         "heading_2": {"rich_text": [{"plain_text": heading}]}}])
+    papers(heading)
+    cpb = _gate(tmp_path, monkeypatch, papers)
     return dict(cpb.scan(body, cpb.known_section_titles(), [], patterns=False))
 
 
 def test_an_appendix_heading_blocks_a_body_that_quotes_it_with_its_label(
-        tmp_path, monkeypatch):
-    problems = _title_problems(tmp_path, monkeypatch,
+        tmp_path, monkeypatch, papers):
+    problems = _title_problems(tmp_path, monkeypatch, papers,
                                "Appendix I Widget Calibration (부록 I 위젯 보정)",
                                "fixes Appendix I Widget Calibration\n")
     assert "paper content" in problems
 
 
 def test_a_numbered_heading_blocks_a_body_that_quotes_it_without_its_label(
-        tmp_path, monkeypatch):
-    problems = _title_problems(tmp_path, monkeypatch,
+        tmp_path, monkeypatch, papers):
+    problems = _title_problems(tmp_path, monkeypatch, papers,
                                "3.2 Adaptive Widget Calibration (3.2 적응형 위젯 보정)",
                                "fixes Adaptive Widget Calibration\n")
     assert "paper content" in problems
+
+
+def test_the_titles_come_from_the_pages_edited_last(
+        tmp_path, monkeypatch, papers):
+    papers("Widget Calibration Under Drift", hours_ago=3)
+    papers("Gadget Alignment From Scratch", hours_ago=1)
+    papers("Sprocket Tuning In The Field", hours_ago=2)
+    cpb = _gate(tmp_path, monkeypatch, papers)
+    assert cpb.known_section_titles(page_limit=2) == [
+        "Gadget Alignment From Scratch", "Sprocket Tuning In The Field"]
+
+
+def test_a_query_that_fails_yields_no_titles(tmp_path, monkeypatch, papers):
+    papers("Widget Calibration Under Drift")
+    cpb = _gate(tmp_path, monkeypatch, papers)
+    for _ in range(notion_api.MAX_SENDS):
+        papers.page.fail_when("server_error",
+                              lambda method, path: path.endswith("/query"))
+    assert cpb.known_section_titles() == []
+
+
+def test_a_page_whose_read_fails_is_left_out(tmp_path, monkeypatch, papers):
+    papers("Widget Calibration Under Drift", hours_ago=1)
+    unread = papers("Gadget Alignment From Scratch")
+    cpb = _gate(tmp_path, monkeypatch, papers)
+    papers.page.fail_when("not_found", lambda method, path: path.startswith(
+        f"/blocks/{unread.replace('-', '')}/children"))
+    assert cpb.known_section_titles() == ["Widget Calibration Under Drift"]

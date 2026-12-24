@@ -203,18 +203,11 @@ class TestDeduplicatingAPage:
         assert len(notion_api.children(page.page_id)) == 6
 
     def test_a_copy_notion_refuses_is_reported_and_the_rest_go(
-            self, in_memory_page, monkeypatch):
+            self, in_memory_page):
         page = self.piled_page(in_memory_page)
         stubborn = notion_api.children(page.page_id)[3]["id"]
-        send = page.send
-
-        def refusing(method, path, body):
-            if method == "PATCH" and path == f"/blocks/{stubborn}":
-                raise notion_api.Refused(f"{method} {path}", 400,
-                                         "validation_error", "refused")
-            return send(method, path, body)
-
-        monkeypatch.setattr(page, "send", refusing)
+        page.fail_when("validation_error", lambda method, path: (
+            method, path) == ("PATCH", f"/blocks/{stubborn}"))
         rep = dt.dedup_tables(page.page_id, apply=True)
         assert rep["archive_failed"][0].startswith(stubborn[-8:])
         assert captions(notion_api.children(page.page_id)) == [

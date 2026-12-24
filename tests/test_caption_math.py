@@ -13,6 +13,7 @@ import pytest
 import extract_paper_figures as ef
 import extract_paper_tables as et
 import link_references as lr
+from in_memory_page import paper_row
 import notion_api
 import verify_sections as vs
 
@@ -319,12 +320,11 @@ class TestNothingRepairsThemOnItsOwn:
     there. (The table injector's case is `test_its_tables_still_read_as_placed`.)
     Repairing them is a decision about pages a person may have arranged."""
 
-    def test_the_figure_healer_leaves_its_figures_alone(self, in_memory_page,
-                                                        monkeypatch):
+    def test_the_figure_healer_leaves_its_figures_alone(self, in_memory_page):
         page = in_memory_page(
-            BODY + [img("f2", "Figure 2: Rollouts on a 5×55\\times 5 grid.")])
+            BODY + [img("f2", "Figure 2: Rollouts on a 5×55\\times 5 grid.")],
+            paper_row("https://arxiv.org/abs/2401.12345"))
         before = notion_api.children(page.page_id)
-        monkeypatch.setattr(ef, "arxiv_id_from_page", lambda _p: "arxiv-id")
         assert ef.heal_figures(page.page_id, apply=True)["skipped_existing"] is True
         assert notion_api.children(page.page_id) == before
 

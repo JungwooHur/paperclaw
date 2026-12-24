@@ -17,6 +17,7 @@ import pytest
 import clean_source_urls as csu
 import collect_papers
 import extract_paper_figures as ef
+from in_memory_page import paper_row
 import link_references as lr
 import notion_api
 import verify_citations as vc
@@ -282,15 +283,15 @@ REFERENCE_LIST = [blk("h", "heading_1", "References")] + [
 @pytest.fixture
 def offline(monkeypatch, in_memory_page):
     """A translated page held in memory, empty, whose source is whatever the
-    test sets; `hold(blocks)` holds another and returns its id. Each page held
-    is left as it was: these are dry runs."""
+    test sets; `hold(blocks, url)` holds another, a row whose `Paper URL` is
+    `url`, and returns its id. Each page held is left as it was: these are dry
+    runs."""
     monkeypatch.setattr(ef, "_has_body_to_anchor", lambda _: True)
     monkeypatch.setattr(collect_papers, "classify_translation", lambda _: "TRANSLATED")
-    monkeypatch.setattr(ef, "arxiv_id_from_page", lambda _: "xxxx")
     held = []
 
-    def hold(blocks):
-        page = in_memory_page(blocks)
+    def hold(blocks, url="https://arxiv.org/abs/2401.12345"):
+        page = in_memory_page(blocks, paper_row(url))
         held.append((page, notion_api.children(page.page_id)))
         return page.page_id
 
@@ -372,9 +373,9 @@ class TestStatesThatAreNotFaultsStayQuiet:
         assert heal(offline["page"])["error"] == "no HTML source"
         assert capsys.readouterr().err == ""
 
-    def test_a_paper_with_no_arxiv_source(self, offline, monkeypatch, capsys):
-        monkeypatch.setattr(ef, "arxiv_id_from_page", lambda _: None)
-        assert heal(offline["page"])["error"] == "no arxiv id"
+    def test_a_paper_with_no_arxiv_source(self, offline, capsys):
+        page_id = offline["hold"]([], url=None)
+        assert heal(page_id)["error"] == "no arxiv id"
         assert capsys.readouterr().err == ""
 
     def test_a_page_too_old_for_the_healer(self, monkeypatch, capsys):

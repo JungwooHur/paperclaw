@@ -11,7 +11,6 @@ import pytest
 import extract_paper_figures as ef
 import extract_pdf_media as pm
 import notion_api
-import notion_upload
 from in_memory_page import uploaded_as
 
 PAGE = (612, 792)
@@ -347,13 +346,7 @@ class TestAContinuedTableOnThePage:
         """The report of a run on a page holding `blocks`, and the page; the file
         of each path in `never_taken` is never taken for its upload."""
         page = in_memory_page(blocks)
-
-        def send_file(upload, path, content_type):
-            if path in never_taken:
-                return "pending"
-            page.finish_upload(upload["id"])
-            return "uploaded"
-        monkeypatch.setattr(notion_upload, "send_file", send_file)
+        page.refuse_files(lambda path: path in never_taken)
         monkeypatch.setattr(pm, "fetch_pdf", lambda *_: "paper.pdf")
         monkeypatch.setattr(pm, "render_media", lambda *a, **k: dict(self.MEDIA))
         rep = pm.inject(page.page_id, "paper.pdf", apply=apply, force=force,

@@ -217,11 +217,6 @@ import inline_emphasis  # noqa: E402  (same, for markdown emphasis)
 import latexml_math  # noqa: E402  (a formula read once, as the page stores it)
 
 
-def fetch_blocks(page_id: str) -> list:
-    """All top-level children of the page."""
-    return notion_api.children(page_id)
-
-
 def reading_order(blocks: list, children) -> list:
     """`blocks` with each `column_list`, at any depth, replaced in place by the
     children of its columns, left column first; `children(block_id)` reads a
@@ -845,8 +840,8 @@ def main() -> int:
     # The injected English reference list is apparatus, not body: scanning it
     # reports the paper's own bibliography as BACKMATTER to delete and its LaTeX
     # as BARE_MATH to rewrite. See reference_section.
-    blocks = reference_section.body_blocks(fetch_blocks(args.page))
-    sections = group_sections(reading_order(blocks, fetch_blocks))
+    blocks = reference_section.body_blocks(notion_api.children(args.page))
+    sections = group_sections(reading_order(blocks, notion_api.children))
     if not sections:
         # `--json` is a CONTRACT: callers parse stdout as JSON no matter the exit
         # code (heal_verify treats unparseable output as a crash and aborts the whole

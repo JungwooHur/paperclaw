@@ -378,6 +378,46 @@ class TestPagesAndDatabases:
             sorts=[{"timestamp": "created_time", "direction": "ascending"}])
         assert [plain_title(r) for r in rows] == ["a"]
 
+    def test_a_query_filter_on_a_url_equal_to_it_ignores_case(
+            self, in_memory_page):
+        page = in_memory_page()
+        db = self.database(page)
+        for name, url in (("a", "https://A.test/1"),
+                          ("b", "https://a.test/12")):
+            notion_api.create_page({"database_id": db["id"]}, {
+                "Name": {"title": [text(name)]}, "URL": {"url": url}})
+        rows = notion_api.query(
+            db["id"], filter={"property": "URL",
+                              "url": {"equals": "https://a.TEST/1"}},
+            sorts=[{"timestamp": "created_time", "direction": "ascending"}])
+        assert [plain_title(r) for r in rows] == ["a"]
+
+    def test_a_query_filter_on_a_title_containing_it_ignores_case(
+            self, in_memory_page):
+        page = in_memory_page()
+        db = self.database(page)
+        for name in ("Widget Calibration", "widget drift", "Other"):
+            notion_api.create_page({"database_id": db["id"]},
+                                   {"Name": {"title": [text(name)]}})
+        rows = notion_api.query(
+            db["id"],
+            filter={"property": "Name", "title": {"contains": "WIDGET"}},
+            sorts=[{"timestamp": "created_time", "direction": "ascending"}])
+        assert [plain_title(r) for r in rows] == [
+            "Widget Calibration", "widget drift"]
+
+    def test_a_query_filter_on_a_property_the_database_lacks_is_refused(
+            self, in_memory_page):
+        page = in_memory_page()
+        db = self.database(page)
+        with pytest.raises(notion_api.Refused) as err:
+            notion_api.query(
+                db["id"], filter={"property": "Nope", "url": {"contains": "a"}},
+                sorts=[{"timestamp": "created_time", "direction": "ascending"}])
+        assert (err.value.status, err.value.code, err.value.message) == (
+            400, "validation_error",
+            "Could not find property with name or id: Nope")
+
     def test_an_updated_property_reads_back(self, in_memory_page):
         page = in_memory_page()
         db = self.database(page)
@@ -484,6 +524,26 @@ class TestTheIntegrationAndUploads:
             notion_api.append(page.page_id, [{"type": "image", "image": {
                 "type": "file_upload", "file_upload": {"id": upload["id"]}}}])
         assert err.value.status == 400
+
+    def test_another_writer_s_change_lands_before_the_request_it_precedes(
+            self, in_memory_page):
+        page = in_memory_page([para(text("a"))])
+        page.meanwhile(lambda method, path: method == "GET",
+                       lambda: notion_api.append(page.page_id,
+                                                 [para(text("b"))]))
+        assert texts(notion_api.children(page.page_id)) == ["a", "b"]
+
+    def test_a_refused_file_answers_failed_and_leaves_its_upload_unsent(
+            self, in_memory_page):
+        page = in_memory_page()
+        page.refuse_files(lambda path: path.endswith("crop.png"))
+        refused = notion_api.start_upload("crop.png", "image/png")
+        taken = notion_api.start_upload("fig.png", "image/png")
+        assert page.take_file(refused["id"], "/tmp/crop.png") == "failed"
+        assert page.take_file(taken["id"], "/tmp/fig.png") == "uploaded"
+        with pytest.raises(notion_api.Refused):
+            notion_api.append(page.page_id, [{"type": "image", "image": {
+                "type": "file_upload", "file_upload": {"id": refused["id"]}}}])
 
 
 class TestRefusingWhatNotionRefuses:
@@ -754,7 +814,8 @@ class TestFailingAChosenRequest:
 
     @pytest.mark.parametrize("kind, status, code", [
         ("conflict", 409, "conflict_error"),
-        ("not_found", 404, "object_not_found")])
+        ("not_found", 404, "object_not_found"),
+        ("validation_error", 400, "validation_error")])
     def test_a_conflict_or_a_not_found_is_refused_at_once(
             self, in_memory_page, kind, status, code):
         page = in_memory_page()
@@ -764,7 +825,8 @@ class TestFailingAChosenRequest:
         assert (err.value.status, err.value.code) == (status, code)
         assert page.send("GET", "/users/me", None)["type"] == "bot"
 
-    @pytest.mark.parametrize("kind", ["conflict", "not_found"])
+    @pytest.mark.parametrize("kind", ["conflict", "not_found",
+                                      "validation_error"])
     def test_a_conflict_or_a_not_found_cannot_have_applied(self, in_memory_page,
                                                            kind):
         page = in_memory_page()

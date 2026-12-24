@@ -37,7 +37,10 @@ rewrite (anything but read-only tools, `git push`/`commit` and `check-pr-body.py
 
 The scan also compares the text against the real section titles on recent Notion
 paper pages, fetched live, which is the only oracle that stays current as papers
-are added. The oracle is cached for the guard in
+are added. It reads the 40 pages edited last and their blocks through the paper
+scripts' client, `groups/main/research-papers/notion_api.py` of the same checkout
+or worktree, imported, never copied; with no token or database id, or a failed
+query, it has no titles, and a page whose read fails is left out. The oracle is cached for the guard in
 `~/.cache/paperclaw/section-titles.json` (0600) and refreshed in the background.
 
 `python3 scripts/check-pr-body.py --sweep` audits what is already up;

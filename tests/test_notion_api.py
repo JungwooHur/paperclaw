@@ -61,7 +61,7 @@ class FakeUrlopen:
     def __call__(self, req, timeout=None):
         self.sent.append(types.SimpleNamespace(
             method=req.get_method(), path=req.full_url[len(API):],
-            body=json.loads(req.data) if req.data else None,
+            body=json.loads(req.data) if req.data else None, data=req.data,
             headers={k.lower(): v for k, v in req.header_items()},
             timeout=timeout))
         outcome = self.outcomes.pop(0)
@@ -150,6 +150,29 @@ class TestReadingToTheEnd:
         assert notion_api.query("db", ORDER) == []
         assert fake.sent[0].body == {"page_size": 100, "sorts": ORDER}
 
+    def test_a_query_with_a_limit_asks_for_that_many_and_reads_no_further(
+            self, notion):
+        fake = notion(listing([{"id": "p1"}, {"id": "p2"}], next_cursor="p3"))
+        pages = notion_api.query("db", ORDER, limit=2)
+        assert [p["id"] for p in pages] == ["p1", "p2"]
+        assert [s.body for s in fake.sent] == [{"page_size": 2, "sorts": ORDER}]
+
+    def test_a_limit_past_one_page_of_the_listing_reads_on_up_to_it(
+            self, notion):
+        ids = [f"p{n}" for n in range(250)]
+        fake = notion(
+            listing([{"id": i} for i in ids[:100]], next_cursor="p100"),
+            listing([{"id": i} for i in ids[100:200]], next_cursor="p200"))
+        pages = notion_api.query("db", ORDER, limit=150)
+        assert [p["id"] for p in pages] == ids[:150]
+        assert len(fake.sent) == 2
+
+    def test_a_limit_below_one_is_an_error_and_sends_nothing(self, notion):
+        fake = notion(listing([]))
+        with pytest.raises(ValueError, match="limit"):
+            notion_api.query("db", ORDER, limit=0)
+        assert fake.sent == []
+
     def test_a_query_without_a_sort_is_an_error_and_sends_nothing(self, notion):
         fake = notion(listing([]))
         with pytest.raises(TypeError):
@@ -205,6 +228,22 @@ def test_an_append_after_a_child_names_it_and_returns_the_new_blocks(notion):
     assert notion_api.append("p1", [PARA], after="b0") == [{"id": "n1"}]
     assert [(s.method, s.path, s.body) for s in fake.sent] == [
         ("PATCH", "/blocks/p1/children", {"children": [PARA], "after": "b0"})]
+
+
+def test_a_body_is_sent_as_utf8_without_ascii_escapes(notion):
+    fake = notion({"object": "block"})
+    notion_api.update_block("b1", {"paragraph": {"rich_text": [
+        {"text": {"content": "번역 ≤ 𝒳"}}]}})
+    assert fake.sent[0].data == (
+        '{"paragraph": {"rich_text": [{"text": {"content": "번역 ≤ 𝒳"}}]}}'
+        .encode("utf-8"))
+
+
+def test_a_lone_surrogate_goes_as_its_json_escape_and_the_rest_as_utf8(
+        notion):
+    fake = notion({"object": "block"})
+    notion_api.update_block("b1", {"x": "번역 \ud83d"})
+    assert fake.sent[0].data == '{"x": "번역 '.encode("utf-8") + b'\\ud83d"}'
 
 
 def test_every_send_carries_the_token_and_api_version(notion):

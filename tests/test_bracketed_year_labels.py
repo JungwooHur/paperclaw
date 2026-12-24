@@ -18,6 +18,7 @@ import pytest
 
 import extract_paper_figures as ef
 import link_references as lr
+from in_memory_page import paper_row
 import notion_api
 import reference_section as rs
 import strip_backmatter as sb
@@ -161,9 +162,14 @@ class TestReadingTheListBack:
 NOW = "2099-01-01T00:00:00.000Z"    # never older than the healer's age gate
 
 
+def paper(in_memory_page, blocks):
+    """An in-memory page holding `blocks`, a paper's row whose `Paper URL` is
+    an arXiv address."""
+    return in_memory_page(blocks, paper_row("https://arxiv.org/abs/2401.12345"))
+
+
 def wire(monkeypatch, html):
     """Point the source fetch at `html`."""
-    monkeypatch.setattr(ef, "arxiv_id_from_page", lambda _p: "2401.12345")
     monkeypatch.setattr(ef, "fetch_html", lambda _a: (html, "https://example.org/"))
 
 
@@ -179,7 +185,7 @@ class TestTheHealerCycleSettles:
     them — against a page held in memory instead of Notion."""
 
     def test_a_list_written_once_stays(self, monkeypatch, in_memory_page):
-        page = in_memory_page(body())
+        page = paper(in_memory_page, body())
         wire(monkeypatch, NATBIB)
         _, first = cycle(page.page_id)
         assert first["refs"] == "injected 3"
@@ -196,7 +202,7 @@ class TestTheHealerCycleSettles:
         mangled = [block("old-ref", "heading_1", "References")] + [
             block(f"old{i}", "paragraph", f"[{label[:-1]}] Author {i}. A title.")
             for i, label in enumerate(LABELS)]
-        page = in_memory_page(body() + mangled)
+        page = paper(in_memory_page, body() + mangled)
         wire(monkeypatch, NATBIB)
         stripped, healed = cycle(page.page_id)
         assert stripped["archived"] == len(mangled)
@@ -235,7 +241,7 @@ class TestAuthorYearCitationsAreLinked:
     def test_the_healer_links_them_when_it_writes_the_list(
             self, monkeypatch, in_memory_page):
         cited = block("c", "paragraph", "앞선 연구 (Roe and Poe, 2019)를 따른다.")
-        page = in_memory_page(body() + [cited])
+        page = paper(in_memory_page, body() + [cited])
         wire(monkeypatch, NATBIB)
         report = lr.heal_references(page.page_id, apply=True, created_time=NOW)
         assert (report["refs"], report["author_year_linked"]) == ("injected 3", 1)
@@ -283,7 +289,7 @@ class TestTheWriterWritesOnlyWhatTheBoundaryReads:
 
     def test_a_list_with_some_long_labels_settles(self, monkeypatch,
                                                   in_memory_page):
-        page = in_memory_page(body(30))
+        page = paper(in_memory_page, body(30))
         wire(monkeypatch, SOME_LONG)
         cycle(page.page_id)
         written = live(page.page_id)
@@ -299,7 +305,7 @@ class TestTheWriterWritesOnlyWhatTheBoundaryReads:
 
     def test_a_list_the_boundary_cannot_read_is_never_written(
             self, monkeypatch, in_memory_page):
-        page = in_memory_page(body(30))
+        page = paper(in_memory_page, body(30))
         before = live(page.page_id)
         wire(monkeypatch, self.HANGUL)
         for _ in range(4):
@@ -310,8 +316,8 @@ class TestTheWriterWritesOnlyWhatTheBoundaryReads:
     def test_force_does_not_trade_a_list_for_nothing(self, monkeypatch,
                                                      in_memory_page):
         texts = written_entries(in_memory_page, lr.parse_bibliography(NATBIB))
-        page = in_memory_page(
-            body() + [block("ref", "heading_1", "References")]
+        page = paper(
+            in_memory_page, body() + [block("ref", "heading_1", "References")]
             + [block(f"e{i}", "paragraph", t) for i, t in enumerate(texts)])
         wire(monkeypatch, self.HANGUL)
         assert lr.link_page(page.page_id, apply=True,
@@ -346,7 +352,7 @@ class TestAListWeWroteButCannotRead:
 
     def test_one_longer_than_half_the_page_is_replaced(self, monkeypatch,
                                                        in_memory_page):
-        page = in_memory_page(body(6) + mangled_list(TWENTY))
+        page = paper(in_memory_page, body(6) + mangled_list(TWENTY))
         wire(monkeypatch, TWENTY)
         stripped, healed = cycle(page.page_id)
         assert "refused" in stripped
@@ -361,7 +367,7 @@ class TestAListWeWroteButCannotRead:
 
     def test_force_replaces_it_instead_of_adding_a_second(self, monkeypatch,
                                                           in_memory_page):
-        page = in_memory_page(body(6) + mangled_list(TWENTY))
+        page = paper(in_memory_page, body(6) + mangled_list(TWENTY))
         wire(monkeypatch, TWENTY)
         lr.link_page(page.page_id, apply=True, force=True)
         assert len(headings_named_references(page.page_id)) == 1
@@ -370,7 +376,7 @@ class TestAListWeWroteButCannotRead:
         # A translation appended below a list placed before it arrived can open
         # with a paragraph; it sits under the list's heading and is not the list.
         after = block("after", "paragraph", SENTENCE * 20)
-        page = in_memory_page(body(6) + mangled_list(TWENTY) + [after])
+        page = paper(in_memory_page, body(6) + mangled_list(TWENTY) + [after])
         wire(monkeypatch, TWENTY)
         lr.heal_references(page.page_id, apply=True, created_time=NOW)
         ids = {b["id"] for b in live(page.page_id)}
@@ -381,7 +387,7 @@ class TestAListWeWroteButCannotRead:
         translated = [block("ref", "heading_1", "References")] + [
             block(f"t{n}", "paragraph", f"[{n}] 제인 도{n} 그리고 앤 투. 지어낸 제목 {n}.")
             for n in range(1, 21)]
-        page = in_memory_page(body(6) + translated)
+        page = paper(in_memory_page, body(6) + translated)
         before = live(page.page_id)
         wire(monkeypatch, TWENTY)
         healed = lr.heal_references(page.page_id, apply=True, created_time=NOW)
@@ -390,7 +396,7 @@ class TestAListWeWroteButCannotRead:
 
     def test_nothing_is_written_when_the_old_list_will_not_go(
             self, monkeypatch, in_memory_page):
-        page = in_memory_page(body(6) + mangled_list(TWENTY))
+        page = paper(in_memory_page, body(6) + mangled_list(TWENTY))
         seeded = {b["id"] for b in live(page.page_id)}
         page.fail_when("conflict", lambda method, path: path == "/blocks/old7")
         wire(monkeypatch, TWENTY)
@@ -457,7 +463,7 @@ class TestAuthorYearLinksFollowARebuiltList:
     exactly like a working link until it is clicked."""
 
     def linked_page(self, monkeypatch, in_memory_page):
-        page = in_memory_page(body() + [block(
+        page = paper(in_memory_page, body() + [block(
             "c", "paragraph", "앞선 연구 (Roe and Poe, 2019)를 따른다.")])
         wire(monkeypatch, NATBIB)
         report = lr.heal_references(page.page_id, apply=True, created_time=NOW)

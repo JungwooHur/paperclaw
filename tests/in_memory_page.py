@@ -39,11 +39,17 @@ EMPTY_PROPERTY = {"title": [], "rich_text": [], "url": None, "number": None,
 SCHEMA = {"title": {}, "rich_text": {}, "url": {},
           "number": {"format": "number"}, "select": {"options": []},
           "multi_select": {"options": []}}
-FAILURES = ("rate_limit", "server_error", "dropped", "conflict", "not_found")
+FAILURES = ("rate_limit", "server_error", "dropped", "conflict", "not_found",
+            "validation_error")
 # Failures Notion answers without applying the request.
-UNAPPLIED = ("rate_limit", "conflict", "not_found")
+UNAPPLIED = ("rate_limit", "conflict", "not_found", "validation_error")
 # Keys under which a request names an object by its id.
 ID_KEYS = ("id", "after", "page_id", "database_id", "block_id", "start_cursor")
+# The integration's own user id, the same on every page.
+BOT_ID = str(uuid.UUID(int=1))
+# (property type, condition) of each property filter a query applies.
+PROPERTY_FILTERS = {("url", "contains"), ("url", "equals"),
+                    ("title", "contains")}
 
 
 def text(content: str, **annotations) -> dict:
@@ -82,6 +88,13 @@ def texts(blocks: list) -> list:
     return [plain(b) for b in blocks]
 
 
+def paper_row(url: str | None) -> dict:
+    """A paper's properties as Notion reads them: an empty title and a
+    `Paper URL` holding `url`."""
+    return {"title": _property("title", "title"),
+            "Paper URL": {"id": "url", "type": "url", "url": url}}
+
+
 def layout(page: "InMemoryPage") -> list:
     """Each top-level block of `page`, read through `notion_api`: an image as
     its caption's text, any other block as its id."""
@@ -110,7 +123,7 @@ class InMemoryPage:
         are the page's, of any type, as Notion reads them; an empty title when
         None.
         """
-        self._ids = (str(uuid.UUID(int=n)) for n in itertools.count(1))
+        self._ids = (str(uuid.UUID(int=n)) for n in itertools.count(2))
         self._blocks = {}  # id -> block as Notion reads it, less has_children
         self._pages = {}
         self._databases = {}
@@ -120,7 +133,10 @@ class InMemoryPage:
         # (kind, applied, matches) of each failure set and not yet met, in the
         # order set
         self._failures = []
-        self.bot_id = next(self._ids)
+        self._refused_files = []  # `refuse_files` matchers, in the order set
+        # (matches, change) of each `meanwhile` change not yet made
+        self._meanwhile = []
+        self.bot_id = BOT_ID
         self._workspace_id = next(self._ids)
         self.page_id = next(self._ids)
         self._add_page(self.page_id, {"type": "workspace", "workspace": True},
@@ -160,9 +176,28 @@ class InMemoryPage:
             raise ValueError(f"Notion applies nothing it answers as {kind}")
         self._failures.append((kind, applied, matches))
 
+    def meanwhile(self, matches, change) -> None:
+        """Makes `change()`, another writer's edit, just before answering the
+        first request that `matches(method, path)` accepts."""
+        self._meanwhile.append((matches, change))
+
     def finish_upload(self, upload_id: str) -> None:
         """Marks a started file upload as sent."""
         self._uploads[upload_id]["status"] = "uploaded"
+
+    def refuse_files(self, matches) -> None:
+        """Makes the file send of each file whose path `matches(path)` accepts
+        answer `failed`, its upload left unsent."""
+        self._refused_files.append(matches)
+
+    def take_file(self, upload_id: str, path: str) -> str:
+        """The status the file send of `path` to a started upload answers:
+        `failed` for a file `refuse_files` names, else `uploaded`, the upload
+        then sent."""
+        if any(matches(path) for matches in self._refused_files):
+            return "failed"
+        self.finish_upload(upload_id)
+        return "uploaded"
 
     def send(self, method: str, path: str, body: dict | None) -> dict:
         """Answers one request as Notion does.
@@ -173,6 +208,10 @@ class InMemoryPage:
             notion_api.NoResponse: A dropped connection was set to fail it.
         """
         request = f"{method} {path}"
+        due = next((m for m in self._meanwhile if m[0](method, path)), None)
+        if due:
+            self._meanwhile.remove(due)
+            due[1]()
         failure = next((f for f in self._failures if f[2](method, path)), None)
         if failure:
             self._failures.remove(failure)
@@ -519,6 +558,12 @@ class InMemoryPage:
         order = {p: n for n, p in enumerate(self._rows[database_id])}
         rows = [self._pages[p] for p in order if not self._pages[p]["archived"]]
         if "filter" in body:
+            name = body["filter"].get("property")
+            if name is not None and (
+                    name not in self._databases[database_id]["properties"]):
+                raise notion_api.Refused(
+                    request, 400, "validation_error",
+                    f"Could not find property with name or id: {name}")
             rows = [r for r in rows if _admits(body["filter"], r)]
         for sort in reversed(body.get("sorts", [])):
             if "timestamp" not in sort:
@@ -681,12 +726,18 @@ def _listing(request, items, params):
 
 def _admits(where, page):
     if "property" in where:
-        if set(where) != {"property", "url"} or set(where["url"]) != {
-                "contains"}:
+        kinds = [k for k in where if k != "property"]
+        conditions = list(where[kinds[0]]) if len(kinds) == 1 else []
+        held = page["properties"][where["property"]]
+        if len(conditions) != 1 or held["type"] != kinds[0] or (
+                (kinds[0], conditions[0]) not in PROPERTY_FILTERS):
             raise NotImplementedError(
                 f"the in-memory page filters by no {where}")
-        return where["url"]["contains"].lower() in (
-            page["properties"][where["property"]]["url"] or "").lower()
+        kind, condition = kinds[0], conditions[0]
+        value = (_plain(held[kind]) if kind == "title" else held[kind] or "")
+        wanted = where[kind][condition].lower()
+        return (wanted in value.lower() if condition == "contains"
+                else wanted == value.lower())
     stamp = where.get("timestamp")
     if stamp not in ("created_time", "last_edited_time") or (
             set(where[stamp]) != {"on_or_after"}):
@@ -737,6 +788,9 @@ def _failure(request, kind):
         return notion_api.Refused(
             request, 409, "conflict_error",
             "Conflict occurred while saving. Please try again.")
+    if kind == "validation_error":
+        return notion_api.Refused(request, 400, "validation_error",
+                                  "body failed validation.")
     if kind == "not_found":
         return notion_api.Refused(
             request, 404, "object_not_found",

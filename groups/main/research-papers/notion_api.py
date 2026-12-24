@@ -119,7 +119,9 @@ class Http:
         """
         req = urllib.request.Request(
             API + path, method=method,
-            data=None if body is None else json.dumps(body).encode(),
+            data=None if body is None
+            else json.dumps(body, ensure_ascii=False).encode(
+                "utf-8", "backslashreplace"),
             headers=headers("application/json"))
         try:
             try:
@@ -221,14 +223,16 @@ def _archived(refusal: Refused) -> bool:
         400, "validation_error", ARCHIVED)
 
 
-def _read_all(send) -> list:
-    """Results of every page of a listing; `send(cursor)` fetches one page."""
+def _read_all(send, limit: int | None = None) -> list:
+    """Results of every page of a listing, or its first `limit` when given;
+    `send(cursor)` fetches one page."""
     results, cursor = [], None
     while True:
         answer = send(cursor)
         results += answer["results"]
-        if not answer["has_more"]:
-            return results
+        if not answer["has_more"] or (
+                limit is not None and len(results) >= limit):
+            return results[:limit]
         cursor = answer["next_cursor"]
 
 
@@ -253,29 +257,35 @@ def page(page_id: str) -> dict:
     return _request("GET", f"/pages/{page_id}")
 
 
-def query(database_id: str, sorts: list, filter: dict | None = None) -> list:
-    """Every page of a database that `filter` admits, in `sorts`' order.
+def query(database_id: str, sorts: list, filter: dict | None = None,
+          limit: int | None = None) -> list:
+    """Every page of a database that `filter` admits, in `sorts`' order, or
+    the first `limit` of them.
 
     Args:
         database_id: The database.
         sorts: Notion's sort objects, at least one: the order the pages are
             read in.
         filter: Notion's filter object; every page when None.
+        limit: The most pages read, at least 1; every page when None.
 
     Raises:
-        ValueError: `sorts` is empty.
+        ValueError: `sorts` is empty, or `limit` is below 1.
     """
     if not sorts:
         raise ValueError("a database query needs at least one sort")
+    if limit is not None and limit < 1:
+        raise ValueError(f"a database query's limit is at least 1, not {limit}")
 
     def send(cursor):
-        body = {"page_size": PAGE_SIZE, "sorts": sorts}
+        body = {"page_size": PAGE_SIZE if limit is None
+                else min(PAGE_SIZE, limit), "sorts": sorts}
         if filter is not None:
             body["filter"] = filter
         if cursor:
             body["start_cursor"] = cursor
         return _request("POST", f"/databases/{database_id}/query", body)
-    return _read_all(send)
+    return _read_all(send, limit)
 
 
 def me() -> dict:
