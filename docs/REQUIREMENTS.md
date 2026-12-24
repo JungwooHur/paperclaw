@@ -154,6 +154,17 @@ read off the code.
   sentences, so overwriting them would defeat it. Sections are matched by their
   thesis, not by a hidden id, because the thesis is the one thing a reader has no
   reason to retype.
+- **A write puts the new record on the page before it removes the old one.** It
+  appends the new blocks and then archives the old record, so an append that
+  fails or is refused leaves the reader's sentences on the page, and an append
+  that landed without an answer leaves two copies, which the next write makes
+  one. Gated by `tests/test_descent.py::TestWritingTheRecord`. A record of more
+  than 100 blocks goes up in more than one request, and a first record cut
+  between them leaves blocks no later write finds: a record is found by its
+  state block, which is written last.
+- **The state bounds the depth.** It is stored in one block, as spans of at
+  most 2,000 UTF-16 units each, and Notion takes at most 100 spans in a block,
+  so a state past about 200,000 units is refused.
 - **Discovery is separated from repair.** Mismatches between translation and
   source are recorded, never corrected. The reader is editing the page while the
   loop runs, and rewriting the body mid-session moves the ground under a layer

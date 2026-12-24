@@ -256,6 +256,15 @@ systemctl --user show <timer> -p LastTriggerUSec    # the direct read of LAST
 systemctl --user show <service> -p ActiveState      # activating = mid-run
 ```
 
+## A Healer Line That Reports a Failure
+
+```bash
+journalctl --user -u paperclaw-qa-heal.service --since "1 hour ago" | grep -iE "error|FAILED|FAIL:|ERR |cut-list"
+```
+
+What each line means, and what its page needs:
+`groups/main/research-papers/README.md`, "Reading what the healer reports".
+
 ## CI Failures
 
 **When CI fails on code nobody touched, compare the `Runner Image` lines of the
