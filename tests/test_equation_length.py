@@ -85,8 +85,7 @@ class TestTheConverter:
         bolded = spaced(2100)[:-1] + " + f^{**} + g^{**}}"
         source = f"{PROSE} ${bolded}$ {PROSE}"
         blocks = sq.build_answer_blocks(source)
-        assert " ".join("".join(b) for b in text_spans(blocks)) == (
-            source.replace("**", "").replace("$", ""))
+        assert " ".join("".join(b) for b in text_spans(blocks)) == source
         assert max(units(c) for b in text_spans(blocks) for c in b) <= 2000
 
     @pytest.mark.parametrize("answer", [
