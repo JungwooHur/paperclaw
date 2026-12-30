@@ -1,6 +1,6 @@
 {
   "sdkVersion": "0.3.337",
-  "sourceHash": "93dcca61447508d416f0c863bfca0770efa4aec35922b4c34fc2f1c89c703213",
+  "sourceHash": "8e9685f9639b9709bbbe1c9c95e0b4877e1501bced1edf35386b0042b3856296",
   "offeredTools": [
     [
       "Bash",
@@ -168,7 +168,7 @@
     {
       "case": "slash command: local",
       "status": "success",
-      "result": "Estimated cost:        $0.0019\nTotal duration (API):  7s\nTotal duration (wall): 22s\nTotal code changes:    0 lines added, 0 lines removed\nUsage by model:\n   claude-sonnet-4-5:  180 input, 90 output, 0 cache read, 0 cache write ($0.0019)\nPrompt cache (main):   1 request · 0% of input tokens from cache · no misses · no prompt caching reported by the API",
+      "result": "Estimated cost:        $0.0019\nTotal duration (API):  7s\nTotal duration (wall): 21s\nTotal code changes:    0 lines added, 0 lines removed\nUsage by model:\n   claude-sonnet-4-5:  180 input, 90 output, 0 cache read, 0 cache write ($0.0019)\nPrompt cache (main):   1 request · 0% of input tokens from cache · no misses · no prompt caching reported by the API",
       "turn": {
         "inputs": [
           "r-cost"
@@ -352,7 +352,7 @@
     {
       "case": "stream broke after its acknowledgement",
       "status": "success",
-      "result": "API Error: API returned an empty or malformed response (HTTP 200) — check for a proxy or gateway intercepting the request. Response: content-type event-stream, body is an event stream (the non-streaming request was answered with a stream), 255 bytes, request-id req_probe, intermediary headers transfer-encoding. This was the non-streaming retry of streaming request req_probe, which failed with: no_events, StreamNoEventsError; 1 stream event received, first after 5 ms, none in the final 1 ms.",
+      "result": "API Error: API returned an empty or malformed response (HTTP 200) — check for a proxy or gateway intercepting the request. Response: content-type event-stream, body is an event stream (the non-streaming request was answered with a stream), 255 bytes, request-id req_probe, intermediary headers transfer-encoding. This was the non-streaming retry of streaming request req_probe, which failed with: no_events, StreamNoEventsError; 1 stream event received, first after 5 ms, none in the final 0 ms.",
       "turn": {
         "inputs": [
           "r-broken"
@@ -485,7 +485,7 @@
     {
       "case": "usage-limit refusal",
       "status": "success",
-      "result": "You've hit your 5-hour limit · resets 8:58am (UTC)",
+      "result": "You've hit your 5-hour limit · resets 8:38am (UTC)",
       "turn": {
         "inputs": [
           "r-refused"

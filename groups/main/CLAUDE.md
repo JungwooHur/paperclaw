@@ -1197,7 +1197,7 @@ Earlier versions of this doc had a fast-path for single papers (main agent proce
 
 Your output is sent to the user or group.
 
-You also have `mcp__paperclaw__send_message` which sends a message immediately while you're still working. This is useful when you want to acknowledge a request before starting longer work. When it is the last thing your turn does, the text you end the turn with is not sent: put everything for the user in the message.
+You also have `mcp__paperclaw__send_message` which sends a message immediately while you're still working. This is useful when you want to acknowledge a request before starting longer work. When it is the last thing your turn does, the text after it is not sent: put every result and open question in the message. Never repeat a sent message: once only a recap is left, end with only `<internal>done</internal>`.
 
 ### Internal thoughts
 
