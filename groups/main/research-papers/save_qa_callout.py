@@ -283,13 +283,12 @@ def _text_spans(text: str, ann: dict) -> list[dict]:
             for piece in _utf16_pieces(text, INLINE_SPAN_MAX_UTF16)]
 
 
-def _math_and_text(text: str, bold: bool) -> list[dict]:
-    """Split one (optionally bold) run into inline equation objects + text spans,
-    dropping stray unbalanced '$', with no text cut. An expression over
-    INLINE_SPAN_MAX_UTF16 code units stays text as the run had it, delimiters
-    included. The bold annotation carries onto equations too, so a bold run that
-    contains math stays fully bold."""
-    ann = {"annotations": {"bold": True}} if bold else {}
+def _math_and_text(text: str, style: dict) -> list[dict]:
+    """Split one run into inline equation objects + text spans, dropping stray
+    unbalanced '$', with no text cut. An expression over INLINE_SPAN_MAX_UTF16
+    code units stays text as the run had it, delimiters included. `style`, the
+    run's annotations that are on, goes on every span, equations included."""
+    ann = {"annotations": style} if style else {}
     out: list[dict] = []
     pos = 0
     for m in _MATH.finditer(text):
@@ -306,18 +305,63 @@ def _math_and_text(text: str, bold: bool) -> list[dict]:
     return out
 
 
-def _inline_rich_text(text: str) -> list[dict]:
-    """Rich_text spans for inline text: **bold** -> annotations, $...$ / \\(...\\)
-    LaTeX -> Notion inline equation objects, everything else plain. Bold is parsed
-    first so a bold run containing math stays fully bold. Empty text -> empty span."""
-    text = wrap_math_text(text)   # bare LaTeX -> $...$ so it becomes equations
+# One delimited formula: `_MATH` without its groups. Two asterisks belong to an
+# inline one only after `{` or `^`, as in `$a^{**}$`; elsewhere they are bold.
+_FORMULA = (r"(?>\$\$.+?\$\$|\\{1,2}\[.+?\\{1,2}\]"
+            r"|\$(?![\s$])(?:[^$\n*]|(?<=[{^])\*++|(?<![{^])\*(?!\*))+?(?<![\s$])\$"
+            r"|\\{1,2}\(.+?\\{1,2}\))")
+# Text no asterisk of which is a mark: a formula or inline code.
+_VERBATIM = rf"(?>{_FORMULA}|`[^`\n]+`)"
+# What an emphasised run holds beside asterisks.
+_INNER = rf"{_VERBATIM}|(?!{_VERBATIM})[^*\n]"
+# Asterisks that open a run stand against its first character and after no word
+# character, `^` or backslash; those that close it stand against its last one.
+_OPENS, _FIRST, _LAST = r"(?<![\w*\\^])", r"(?=[^\s*,.)\]}])", r"(?<=[^\s*])"
+_EMPHASIS = re.compile(
+    rf"(?P<verbatim>{_VERBATIM})"
+    rf"|{_OPENS}\*\*\*{_FIRST}(?P<both>(?:{_INNER})+?){_LAST}\*\*\*(?!\*)"
+    rf"|{_OPENS}\*\*{_FIRST}(?P<bold>(?:{_INNER}|\*(?!\*)|\*(?=\*\*(?!\*)))+?)(?<=\S)\*\*(?!\*)"
+    rf"|\*\*(?!\*)(?P<plain_bold>(?:{_INNER})+?)\*\*"
+    rf"|{_OPENS}\*{_FIRST}(?P<italic>(?:{_INNER})+?){_LAST}\*(?![A-Za-z0-9_*])", re.DOTALL)
+
+
+def _styled(text: str, style: dict) -> list[dict]:
+    """Rich_text spans for `text` whose markdown emphasis adds to `style`."""
     out: list[dict] = []
-    for seg in re.split(r"(\*\*[^*\n]+?\*\*)", text):
-        if not seg:
+    pos = 0
+    for m in _EMPHASIS.finditer(text):
+        kind = m.lastgroup
+        if kind == "verbatim":
             continue
-        bold = len(seg) >= 4 and seg.startswith("**") and seg.endswith("**")
-        out.extend(_math_and_text(seg[2:-2] if bold else seg, bold))
-    return out or [{"type": "text", "text": {"content": ""}}]
+        out.extend(_math_and_text(text[pos:m.start()], style))
+        if kind == "italic":
+            out.extend(_math_and_text(m[kind], {**style, "italic": True}))
+        else:
+            on = {"bold": True, "italic": True} if kind == "both" else {"bold": True}
+            out.extend(_styled(m[kind], {**style, **on}))
+        pos = m.end()
+    return out + _math_and_text(text[pos:], style)
+
+
+def _inline_rich_text(text: str) -> list[dict]:
+    """Rich_text spans for inline text: **bold** and *italic* -> annotations,
+    $...$ / \\(...\\) LaTeX -> Notion inline equation objects, everything else
+    plain. A styled run's formulas carry its style. Empty text -> empty span."""
+    text = wrap_math_text(text)   # bare LaTeX -> $...$ so it becomes equations
+    return _styled(text, {}) or [{"type": "text", "text": {"content": ""}}]
+
+
+def chat_bold(answer: str) -> str:
+    """A chat answer with `*bold*`, WhatsApp's mark, written as markdown's
+    `**bold**`; its code and formulas as they were."""
+    def mark(m: re.Match) -> str:
+        return f"*{m[0]}*" if m.lastgroup == "italic" else m[0]
+
+    out, pos = [], 0
+    for fence in CODE_FENCE_RE.finditer(answer):
+        out += [_EMPHASIS.sub(mark, answer[pos:fence.start()]), fence[0]]
+        pos = fence.end()
+    return "".join(out) + _EMPHASIS.sub(mark, answer[pos:])
 
 
 # Notion rejects any block carrying more than this many rich_text spans.
@@ -405,23 +449,73 @@ def _is_md_table(para: str) -> bool:
     return bool(re.match(r"^\s*\|?\s*:?-+", lines[1]))
 
 
-def _group_list_items(para: str, marker_re: str) -> list[str]:
-    """Split a list paragraph into item texts, merging continuation lines.
+_BULLET = re.compile(r"\s*([-*•‣▪◦])\s+(.*)")
+_NUMBER = re.compile(r"\s*(\d+\.)\s+(.*)")
+# A formula, over as many lines as it takes.
+_WRAPPED_FORMULA = re.compile(rf"{_FORMULA}|\$(?![\s$])[^$*]+?(?<![\s$])\$", re.DOTALL)
 
-    A list item's wrapped/indented continuation line does NOT start with the
-    marker; it belongs to the item above. The previous version dropped such
-    lines, losing content (e.g. '* CoT:\\n    explanation...' kept only 'CoT:').
-    """
-    items: list[str] = []
-    for line in para.split("\n"):
-        m = re.match(marker_re, line)
-        if m:
-            # Append even when empty (e.g. "* " with text on the next line), so
-            # continuation lines merge into THIS item, not the previous one.
-            items.append(sanitize(m.group(1)))
-        elif line.strip() and items:
-            items[-1] = (items[-1] + " " + sanitize(line)).strip()
-    return [it for it in items if it]
+
+def _unwrap_formulas(para: str) -> str:
+    """`para` with each formula on one line. `$...$` over several lines is one
+    when it holds a math sign and no Hangul, and starts in no heading or item."""
+    def unwrap(m: re.Match) -> str:
+        line = para[para.rfind("\n", 0, m.start()) + 1:m.start()]
+        if re.match(r"\$[^$]", m[0]) and (
+                _KOREAN_RE.search(m[0]) or not _MATH_HINT.search(m[0])
+                or re.match(r"\s*#{1,6}\s", line) or _BULLET.match(line)
+                or _NUMBER.match(line)):
+            return m[0]
+        return m[0].replace("\n", " ")
+    return _WRAPPED_FORMULA.sub(unwrap, para)
+
+
+def _list_start(para: str) -> int | None:
+    """Where the first list of `para` starts, None without one.
+
+    That is its first line, when marked as an item, or the first bulleted or `1.`
+    line that has company: a `•`-like mark, another item, or a line above it that
+    ends in a colon or in bold or italic."""
+    lines = para.split("\n")
+    if _BULLET.match(lines[0]) or _NUMBER.match(lines[0]):
+        return 0
+    at = [i for i, line in enumerate(lines)
+          if (m := _BULLET.match(line) or _NUMBER.match(line))
+          and (m[1] in "-*•‣▪◦" or m[1] == "1.")]
+    if not at:
+        return None
+    mark = lines[at[0]].lstrip()[0]
+    if (len(at) > 1 or mark in "•‣▪◦" or _NUMBER.match("\n".join(lines[at[0] + 1:]))
+            or lines[at[0] - 1].rstrip().endswith((":", "：", "*"))):
+        return sum(len(line) + 1 for line in lines[:at[0]])
+    return None
+
+
+def _list_blocks(text: str) -> list[dict]:
+    """The items of a list, one block each. A line without a marker belongs to
+    the item above it. Numbers of a list that has bullets too stay characters, in
+    paragraphs: Notion restarts its own count after a bullet. What an item holds
+    past one block's limits follows it in paragraphs."""
+    items: list[list[str]] = []        # [number or "", text]
+    for line in text.split("\n"):
+        number, bullet = _NUMBER.match(line), _BULLET.match(line)
+        if number:
+            items.append([number[1], sanitize(number[2])])
+        elif bullet:
+            items.append(["", sanitize(bullet[2])])
+        else:
+            items[-1][1] = (items[-1][1] + " " + sanitize(line)).strip()
+    mixed = len({bool(number) for number, _ in items}) == 2
+    out: list[dict] = []
+    for number, item in items:
+        if not item:
+            continue
+        if number and mixed:
+            out.extend(_paragraph_blocks(f"{number} {item}"))
+            continue
+        kind = "numbered_list_item" if number else "bulleted_list_item"
+        first, *rest = _paragraph_blocks(item)
+        out += [{"object": "block", "type": kind, kind: first["paragraph"]}, *rest]
+    return out
 
 
 _MATH_LANGS = {"math", "latex", "tex", "equation"}
@@ -504,6 +598,7 @@ def _prose_blocks(prose_md: str) -> list[dict]:
             # literal "---" paragraph).
             blocks.append({"object": "block", "type": "divider", "divider": {}})
             continue
+        para = _unwrap_formulas(para)
         first = para.split("\n", 1)[0]
         m_head = re.match(r"^(#{1,6})\s+(.*)", first)
         if m_head:
@@ -511,26 +606,17 @@ def _prose_blocks(prose_md: str) -> list[dict]:
             blocks.append(_heading_block(level, sanitize(m_head.group(2))))
             rest = para[len(first):].strip()
             if rest:
-                blocks.extend(_prose_paragraphs(rest))
-            continue
-        if first.lstrip().startswith(("- ", "* ")):
-            for txt in _group_list_items(para, r"^\s*[\-*]\s+(.*)"):
-                blocks.append({"object": "block", "type": "bulleted_list_item",
-                               "bulleted_list_item": {"rich_text":
-                                   _inline_rich_text(txt[:2000])[:MAX_RICH_TEXT_SPANS]}})
-            continue
-        if re.match(r"^\s*\d+\.\s", first):
-            for txt in _group_list_items(para, r"^\s*\d+\.\s+(.*)"):
-                blocks.append({"object": "block", "type": "numbered_list_item",
-                               "numbered_list_item": {"rich_text":
-                                   _inline_rich_text(txt[:2000])[:MAX_RICH_TEXT_SPANS]}})
+                blocks.extend(_prose_blocks(rest))
             continue
         if first.lstrip().startswith("> "):
             quote = "\n".join(re.sub(r"^\s*>\s?", "", ln) for ln in para.split("\n"))
             blocks.append({"object": "block", "type": "quote",
                            "quote": {"rich_text": _inline_rich_text(sanitize(quote)[:2000])}})
             continue
-        blocks.extend(_prose_paragraphs(para))
+        start = _list_start(para)
+        blocks.extend(_prose_paragraphs(para[:start]))
+        if start is not None:
+            blocks.extend(_list_blocks(para[start:]))
     return blocks
 
 
@@ -543,11 +629,11 @@ def build_answer_blocks(answer_md: str) -> list[dict]:
     Handles:
       ```lang\\n…``` fenced code blocks  -> code blocks (newlines preserved)
       # / ## / ### / #### headings       -> heading_1 / heading_2 / heading_3 (clamped)
-      - or *  list items                 -> bulleted_list_item
+      -, * or • list items               -> bulleted_list_item
       N. list items                      -> numbered_list_item
       > quote                            -> quote
       | md | table |                     -> code block (markdown) to preserve alignment
-      **bold** inline                    -> rich_text with annotations.bold
+      **bold**, *italic* inline          -> rich_text with annotations
       otherwise                          -> paragraph
     Newlines inside code fences are preserved verbatim; outside, single
     newlines inside a paragraph collapse to spaces per `sanitize()`.
@@ -597,7 +683,7 @@ def build_callout(question: str, answer_md: str) -> dict:
                 "type": "toggle",
                 "toggle": {
                     "rich_text": [{"type": "text", "text": {"content": q}}],
-                    "children": build_answer_blocks(answer_md),
+                    "children": build_answer_blocks(chat_bold(answer_md)),
                 },
             }],
         },

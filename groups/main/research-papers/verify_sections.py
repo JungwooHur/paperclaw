@@ -109,7 +109,10 @@ _ARTIFACT_PATS = [
     # (f(**a) and g(**b)). Not anchored on a trailing word boundary, so Korean
     # particles glued to bold (**중요**입니다) are still caught.
     ("markdown-bold",
-     re.compile(r"\*\*(?=\S)(?![^*\n]*\)[^*\n]*\()[^*\n]{1,100}?(?<=\S)\*\*")),
+     re.compile(r"\*\*(?=\S)(?![^*\n]*\)[^*\n]*\()[^*\n]{1,100}?(?<=\S)\*\*"
+                r"|(?<![A-Za-z0-9_*])\*\*(?=[^\s*,.)\]}])"
+                r"(?!(?:[^*\n]|\*(?!\*))*\)(?:[^*\n]|\*(?!\*))*\()"
+                r"(?:[^*\n]|\*(?!\*)){1,100}?(?<=[^\s*])\*\*(?!\*)")),
     ("markdown-heading", re.compile(r"(?:^|\n)#{1,6}\s")),
     ("markdown-rule", re.compile(r"(?:^|\n)(?:---+|\*\*\*+|___+)\s*(?:\n|$)")),
     ("markdown-bullet", re.compile(r"(?:^|\n)\s*[\*\-]\s+\S")),
